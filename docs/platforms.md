@@ -4,7 +4,14 @@ Runners are Linux containers. On macOS and Windows, Docker runs them in a Linux 
 
 ## macOS
 
-Install OrbStack or Docker Desktop and keep it running. Install the Xcode Command Line Tools (`xcode-select --install`) for the linker and Rust/Cargo 1.85 or later, then:
+Install OrbStack or Docker Desktop and keep it running. With Homebrew:
+
+```bash
+brew install clroot/tap/runnerctl
+runnerctl image pull
+```
+
+Without Homebrew, install the Xcode Command Line Tools (`xcode-select --install`) for the linker and Rust/Cargo 1.85 or later, then:
 
 ```bash
 cargo install runnerctl --locked
@@ -16,7 +23,7 @@ The [first runner](../README.md#your-first-runner) steps are the same as on Linu
 - It runs while you are logged in. Docker Desktop and OrbStack also need a logged-in user, so an unattended Mac needs automatic login and its Docker app set to open at login.
 - It writes its log to `<home>/manager.log`.
 - It records `PATH`, `DOCKER_HOST`, `DOCKER_CONTEXT` and `DOCKER_CONFIG` from the shell that runs `service install`. Run it again after switching Docker apps or contexts.
-- macOS privacy protection blocks agents from Desktop, Documents, Downloads and iCloud Drive, so `service install` refuses a binary or `--home` in those folders. The defaults, `~/.cargo/bin` and `~/.config/runnerctl`, are fine.
+- macOS privacy protection blocks agents from Desktop, Documents, Downloads and iCloud Drive, so `service install` refuses a binary or `--home` in those folders. The defaults, Homebrew or `~/.cargo/bin` and `~/.config/runnerctl`, are fine.
 - `service uninstall` stops and disables the agent and keeps the plist.
 
 Docker Desktop shares only some folders with its VM: `/Users`, `/Volumes`, `/private`, `/tmp` and `/var/folders` by default. Keep `--home` in one of them. `runnerctl doctor` fails its `docker:bind` check when the daemon cannot read the home directory through a bind mount.
