@@ -67,7 +67,7 @@ GitHub's [update policy](https://docs.github.com/en/actions/reference/runners/se
 cargo install runnerctl --locked   # or: brew upgrade runnerctl
 runnerctl image pull
 # Use the version tag matching the newly installed CLI.
-runnerctl upgrade --pool ci --image ghcr.io/clroot/runnerctl-runner:v0.4.4
+runnerctl upgrade --pool ci --image ghcr.io/clroot/runnerctl-runner:v0.4.5
 runnerctl doctor
 ```
 
