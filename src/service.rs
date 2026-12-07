@@ -1,7 +1,7 @@
 use crate::config::{Paths, atomic_write};
 use anyhow::{Result, ensure};
 #[cfg(unix)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::{fs, process::Command};
 
 #[cfg(target_os = "macos")]
@@ -10,6 +10,33 @@ pub use launchd::{install, uninstall};
 pub use systemd::{install, uninstall};
 #[cfg(windows)]
 pub use task::{install, run, uninstall};
+
+// Homebrew removes the versioned Cellar directory on upgrade; its opt link stays valid.
+#[cfg(unix)]
+fn homebrew_opt(exe: &Path) -> Option<PathBuf> {
+    let bin = exe.parent()?;
+    let formula = bin.parent()?.parent()?;
+    let cellar = formula.parent()?;
+    if bin.file_name()? != "bin" || cellar.file_name()? != "Cellar" {
+        return None;
+    }
+    Some(
+        cellar
+            .parent()?
+            .join("opt")
+            .join(formula.file_name()?)
+            .join("bin")
+            .join(exe.file_name()?),
+    )
+}
+/// The path a service definition starts: this binary, at a location that survives upgrades.
+#[cfg(unix)]
+fn service_exe() -> Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    Ok(homebrew_opt(&exe)
+        .filter(|path| path.exists())
+        .unwrap_or(exe))
+}
 
 #[cfg(not(any(target_os = "macos", windows)))]
 mod systemd {
@@ -51,7 +78,7 @@ mod systemd {
             });
         let dir = root.join("systemd/user");
         fs::create_dir_all(&dir)?;
-        let exe = std::env::current_exe()?;
+        let exe = service_exe()?;
         let body = format!(
             "[Unit]\nDescription=GitHub Actions runner pool manager\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStart={} --home {} manager\nRestart=on-failure\nRestartSec=10\nUMask=0077\nTimeoutStopSec=300\n\n[Install]\nWantedBy=default.target\n",
             quote(&exe.to_string_lossy())?,
@@ -110,7 +137,7 @@ mod launchd {
     pub fn install(paths: &Paths) -> Result<()> {
         let user_home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         let dir = user_home.join("Library/LaunchAgents");
-        let exe = std::env::current_exe()?;
+        let exe = service_exe()?;
         // macOS privacy protection denies these folders to agents without Full Disk Access.
         for path in [&exe, &paths.home] {
             ensure!(
@@ -301,5 +328,27 @@ mod task {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn homebrew_cellar_paths_map_to_the_opt_link() {
+        assert_eq!(
+            homebrew_opt(Path::new(
+                "/home/linuxbrew/.linuxbrew/Cellar/runnerctl/0.4.4/bin/runnerctl"
+            )),
+            Some(PathBuf::from(
+                "/home/linuxbrew/.linuxbrew/opt/runnerctl/bin/runnerctl"
+            ))
+        );
+        assert_eq!(
+            homebrew_opt(Path::new("/home/me/.cargo/bin/runnerctl")),
+            None
+        );
+        assert_eq!(homebrew_opt(Path::new("/opt/homebrew/bin/runnerctl")), None);
     }
 }

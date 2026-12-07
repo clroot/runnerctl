@@ -32,9 +32,20 @@ Runners are always Linux containers; on macOS and Windows they run in Docker's L
 
 See [macOS and Windows](docs/platforms.md) for setup, and the [compatibility record](docs/compatibility.md) for tested versions and limits.
 
-## Install with Cargo
+## Install
 
-On the Docker host, install Rust/Cargo 1.85 or later and a C compiler/linker. Docker must be running, and your user must be able to access its local socket. On a Mac or Windows PC, read [macOS and Windows](docs/platforms.md) first. The commands below work the same in PowerShell and Command Prompt.
+Docker must be running on the host, and your user must be able to access its local socket. On a Mac or Windows PC, read [macOS and Windows](docs/platforms.md) first.
+
+With [Homebrew](https://brew.sh) on macOS or Linux:
+
+```bash
+brew install clroot/tap/runnerctl
+runnerctl image pull
+```
+
+Homebrew builds the CLI from the release source and installs Rust for the build. Update with `brew upgrade runnerctl`.
+
+With Cargo, install Rust/Cargo 1.85 or later and a C compiler/linker. The commands work the same in PowerShell and Command Prompt:
 
 ```bash
 cargo install runnerctl --locked
@@ -42,7 +53,9 @@ runnerctl --version
 runnerctl image pull
 ```
 
-The CLI comes from crates.io. `image pull` downloads the matching versioned runner image from GHCR; releases build images for Linux amd64 and arm64. Add `~/.cargo/bin` (`%USERPROFILE%\.cargo\bin` on Windows) to `PATH` if needed. Repeat `cargo install runnerctl --locked` to update the CLI.
+Add `~/.cargo/bin` (`%USERPROFILE%\.cargo\bin` on Windows) to `PATH` if needed. Repeat `cargo install runnerctl --locked` to update the CLI.
+
+`image pull` downloads the matching versioned runner image from GHCR; releases build images for Linux amd64 and arm64.
 
 ## Your first runner
 

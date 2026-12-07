@@ -64,7 +64,7 @@ Automatic runner self-updates are disabled. `doctor` reads `io.runnerctl.runner.
 GitHub's [update policy](https://docs.github.com/en/actions/reference/runners/self-hosted-runners#runner-software-updates-on-self-hosted-runners) requires regular updates and can stop assigning jobs to outdated runners.
 
 ```bash
-cargo install runnerctl --locked
+cargo install runnerctl --locked   # or: brew upgrade runnerctl
 runnerctl image pull
 # Use the version tag matching the newly installed CLI.
 runnerctl upgrade --pool ci --image ghcr.io/clroot/runnerctl-runner:v0.4.4
