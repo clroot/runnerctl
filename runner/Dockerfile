@@ -21,6 +21,35 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     sudo \
     unzip \
     zip \
+    # Shared libraries Chromium needs to start, as listed by Playwright's
+    # `install-deps chromium` for Ubuntu 24.04. Jobs cannot install them without
+    # sudo. The browser itself is left to `playwright install chromium`, which
+    # downloads the build matching the project's Playwright version as the
+    # runner user. fonts-liberation gives pages a metric-compatible fallback for
+    # Arial, Times New Roman and Courier New; CJK and emoji fonts and Xvfb are
+    # left out for size.
+    fonts-liberation \
+    libasound2t64 \
+    libatk-bridge2.0-0t64 \
+    libatk1.0-0t64 \
+    libatspi2.0-0t64 \
+    libcairo2 \
+    libcups2t64 \
+    libdbus-1-3 \
+    libdrm2 \
+    libgbm1 \
+    libglib2.0-0t64 \
+    libnspr4 \
+    libnss3 \
+    libpango-1.0-0 \
+    libx11-6 \
+    libxcb1 \
+    libxcomposite1 \
+    libxdamage1 \
+    libxext6 \
+    libxfixes3 \
+    libxkbcommon0 \
+    libxrandr2 \
     && rm -rf /var/lib/apt/lists/*
 
 # Docker CLI만 설치한다. 데몬은 호스트 소켓을 그대로 쓰므로 엔진(docker-ce,
