@@ -41,7 +41,7 @@ impl Drop for ServerCleanup {
     }
 }
 
-async fn github_connection(mut stream: TcpStream, live_id: String) {
+async fn github_connection(mut stream: TcpStream, live_id: String, refuse_delete: bool) {
     let mut reader = BufReader::new(&mut stream);
     let mut first = String::new();
     if reader.read_line(&mut first).await.is_err() {
@@ -55,6 +55,11 @@ async fn github_connection(mut stream: TcpStream, live_id: String) {
     }
     let (status, body) = if first.contains("registration-token") {
         ("201 Created", json!({"token":"short-lived-test-token"}))
+    } else if first.starts_with("DELETE") && refuse_delete {
+        (
+            "422 Unprocessable Entity",
+            json!({"message": "Bad request - Runner is still running a job"}),
+        )
     } else if first.starts_with("DELETE") {
         ("204 No Content", Value::Null)
     } else {
@@ -84,6 +89,11 @@ async fn github_connection(mut stream: TcpStream, live_id: String) {
 }
 
 async fn github_server(live_id: String) -> (String, ServerCleanup) {
+    github_server_with(live_id, false).await
+}
+
+/// Lists `live_id` as a registered runner; `refuse_delete` makes GitHub reject its removal.
+async fn github_server_with(live_id: String, refuse_delete: bool) -> (String, ServerCleanup) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
@@ -92,7 +102,7 @@ async fn github_server(live_id: String) -> (String, ServerCleanup) {
                 break;
             };
             let live_id = live_id.clone();
-            tokio::spawn(github_connection(stream, live_id));
+            tokio::spawn(github_connection(stream, live_id, refuse_delete));
         }
     });
     (base, ServerCleanup(Some(task)))
@@ -487,4 +497,43 @@ async fn docker_reboot_interrupted_exits_are_replaced_without_backoff() {
     assert_eq!(e.state.runs[&replacement_id].phase, "starting");
     let containers = Docker::list(&manager_id).await.unwrap();
     assert_eq!(run_labels(&containers), vec![replacement_id]);
+}
+
+#[tokio::test]
+#[ignore = "requires Docker; see tests/README.md"]
+async fn docker_forced_stop_finishes_when_github_refuses_registration_removal() {
+    let (_dir, mut e) = fixture().unwrap();
+    let manager_id = e.state.manager_id.clone();
+    let id = format!("rc-{}-refused", &manager_id[..8]);
+    let (base, _server) = github_server_with(id.clone(), true).await;
+    e.github = Github::testing(base);
+    // The container is already gone; only the GitHub registration remains.
+    let mut run = test_run(&e, &id, "cleanup");
+    run.retiring = true;
+    e.state.runs.insert(id.clone(), run.clone());
+    e.save().unwrap();
+    let directory = e.paths.home.join("runs").join(&id);
+    config::secure_dir(&directory).unwrap();
+
+    // A drain stop keeps the run and says how to finish it.
+    e.tick().await.unwrap();
+    assert!(e.state.runs.contains_key(&id));
+    assert!(directory.exists());
+    let error = e.state.pools["recovery"].error.clone().unwrap();
+    assert!(error.contains("GitHub refused to remove runner"), "{error}");
+    assert!(error.contains("runner id 9001"), "{error}");
+    assert!(error.contains("still running a job"), "{error}");
+    assert!(error.contains("--force"), "{error}");
+
+    e.handle(Request::Stop {
+        pool: Some("recovery".into()),
+        all: false,
+        force: true,
+    })
+    .await
+    .unwrap();
+    e.tick().await.unwrap();
+    assert!(!e.state.runs.contains_key(&id));
+    assert!(!directory.exists());
+    assert!(e.state.pools["recovery"].error.is_none());
 }

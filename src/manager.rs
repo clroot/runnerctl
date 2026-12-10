@@ -1,12 +1,12 @@
 use crate::{
     config::{self, Config, Paths},
     docker::Docker,
-    github::{Github, RemoteRunner},
+    github::{self, Github, RemoteRunner},
     ipc,
     protocol::{Request, Response},
     state::{PoolState, RetryScope, Run, State, Store, now},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use fs2::FileExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -256,7 +256,7 @@ impl Engine {
                         .any(|r| r.pool_id == self.state.pools[n].id)
                 });
                 Ok(
-                    json!({"stopped":targets,"pending":pending,"mode":if force {"force"} else {"drain"},"message":if force {"Termination requested; running jobs may be interrupted. Registration cleanup waits for GitHub connectivity."} else {"Replacements disabled. Existing idle runners can still accept one job before removal; busy jobs finish naturally. Use --wait to watch cleanup, or --force to terminate work."}}),
+                    json!({"stopped":targets,"pending":pending,"mode":if force {"force"} else {"drain"},"message":if force {"Termination requested; running jobs may be interrupted. Registration cleanup waits for GitHub connectivity; a registration GitHub refuses to remove is left behind and logged."} else {"Replacements disabled. Existing idle runners can still accept one job before removal; busy jobs finish naturally. Use --wait to watch cleanup, or --force to terminate work."}}),
                 )
             }
             Request::Restart { pool, all, force } => {
@@ -332,7 +332,7 @@ impl Engine {
                 }
                 self.save()?;
                 Ok(
-                    json!({"removing":pool,"pending":true,"mode":if force {"force"} else {"drain"},"message":if force {"Removal and termination requested; running jobs may be interrupted. Registration cleanup waits for GitHub connectivity."} else {"Removal requested. Idle runners can accept one final job; cleanup completes after all runners exit."}}),
+                    json!({"removing":pool,"pending":true,"mode":if force {"force"} else {"drain"},"message":if force {"Removal and termination requested; running jobs may be interrupted. Registration cleanup waits for GitHub connectivity; a registration GitHub refuses to remove is left behind and logged."} else {"Removal requested. Idle runners can accept one final job; cleanup completes after all runners exit."}}),
                 )
             }
             Request::Auth {
@@ -714,8 +714,23 @@ impl Engine {
                     .external(github.remove(&pool.auth, &auth, &scope, remote.id))
                     .await
                 {
-                    cleanup_error.get_or_insert(error);
-                    continue;
+                    if !github::refused(&error) {
+                        cleanup_error.get_or_insert(error);
+                        continue;
+                    }
+                    // GitHub can keep refusing, e.g. while it still counts a job for a runner whose
+                    // container is gone, so a forced stop finishes local cleanup without it.
+                    if !run.force {
+                        cleanup_error.get_or_insert(anyhow!(
+                            "GitHub refused to remove runner {id} (runner id {}): {error}. Remove it in GitHub's runner settings, or use --force to finish local cleanup",
+                            remote.id
+                        ));
+                        continue;
+                    }
+                    eprintln!(
+                        "warning: GitHub refused to remove runner {id} (runner id {}) of pool {name}: {error}. Local cleanup continues because the runner was stopped with --force; remove the registration in GitHub's runner settings",
+                        remote.id
+                    );
                 }
             }
             let directory = paths.home.join("runs").join(&id);

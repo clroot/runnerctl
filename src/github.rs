@@ -28,6 +28,55 @@ pub struct RemoteRunner {
     pub status: String,
     pub busy: bool,
 }
+/// A non-success GitHub response, kept typed so callers can tell refusals from outages.
+#[derive(Debug)]
+pub struct ApiError {
+    status: StatusCode,
+    message: String,
+}
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for ApiError {}
+
+/// GitHub answered and refused this request; retrying the same request will not change that.
+pub fn refused(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<ApiError>()
+        .is_some_and(|e| refusal(e.status))
+}
+
+// Credential, permission and rate-limit responses are excluded: they recover on their own or
+// after the credential is fixed, and their bodies are never logged.
+fn refusal(status: StatusCode) -> bool {
+    status.is_client_error()
+        && !matches!(
+            status,
+            StatusCode::UNAUTHORIZED
+                | StatusCode::FORBIDDEN
+                | StatusCode::REQUEST_TIMEOUT
+                | StatusCode::TOO_MANY_REQUESTS
+        )
+}
+
+/// The `message` of a GitHub error body, reduced to one short line. Other fields and
+/// non-JSON bodies are ignored so arbitrary response content does not reach logs.
+fn error_reason(body: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let message = value.get("message")?.as_str()?;
+    let line: String = message
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(300)
+        .collect();
+    (!line.is_empty()).then_some(line)
+}
+
 #[derive(Clone)]
 pub struct Github {
     client: Client,
@@ -153,12 +202,9 @@ impl Github {
             .await
             .map_err(|_| anyhow!("GitHub App token connection failed"))?;
         if !response.status().is_success() {
-            return Err(self.response_error(
-                &response,
-                key,
-                generation,
-                "GitHub App installation token",
-            ));
+            return Err(self
+                .response_error(&response, key, generation, "GitHub App installation token")
+                .into());
         }
         let data: Value = response
             .json()
@@ -230,7 +276,14 @@ impl Github {
             .map_err(|_| anyhow!("GitHub connection failed"))?;
         let status = response.status();
         if !status.is_success() && status != StatusCode::NOT_FOUND {
-            return Err(self.response_error(&response, key, generation, "GitHub"));
+            let mut error = self.response_error(&response, key, generation, "GitHub");
+            // A status alone does not say why GitHub refused (e.g. a runner still holding a job).
+            if refusal(status) {
+                if let Some(reason) = error_reason(&response.bytes().await.unwrap_or_default()) {
+                    error.message = format!("{}: {reason}", error.message);
+                }
+            }
+            return Err(error.into());
         }
         if status == StatusCode::NOT_FOUND {
             return Ok(json!({"not_found": true}));
@@ -249,7 +302,7 @@ impl Github {
         key: String,
         generation: u64,
         context: &str,
-    ) -> anyhow::Error {
+    ) -> ApiError {
         let status = response.status();
         let remaining = response
             .headers()
@@ -298,7 +351,7 @@ impl Github {
                     .insert(key, (now().saturating_add(wait), message.clone()));
             }
         }
-        anyhow!("{message}")
+        ApiError { status, message }
     }
     pub async fn list(
         &self,
@@ -710,6 +763,60 @@ pub mod tests {
         assert!(foreign.lock().unwrap().is_empty());
         task.abort();
         foreign_task.abort();
+    }
+    #[tokio::test]
+    async fn refusals_carry_github_message_and_are_told_apart_from_outages() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let g = Github::testing(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move {
+            let replies = [
+                (
+                    "422 Unprocessable Entity",
+                    json!({"message": "Bad request - Runner \"rc-1\" is\n still running a job", "documentation_url": "https://docs.github.com/private"}).to_string(),
+                ),
+                ("422 Unprocessable Entity", "not json".to_owned()),
+                ("503 Service Unavailable", json!({"message": "unavailable"}).to_string()),
+                ("403 Forbidden", json!({"message": "Resource not accessible"}).to_string()),
+            ];
+            for (status, body) in replies {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                reader.get_mut().write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let auth = pat_auth(dir.path());
+        let scope = "/orgs/example";
+        let error = g.remove("p", &auth, scope, 7).await.unwrap_err();
+        assert!(refused(&error));
+        assert_eq!(
+            error.to_string(),
+            "GitHub API error (422 Unprocessable Entity): Bad request - Runner \"rc-1\" is still running a job"
+        );
+        let error = g.remove("p", &auth, scope, 7).await.unwrap_err();
+        assert!(refused(&error));
+        assert_eq!(
+            error.to_string(),
+            "GitHub API error (422 Unprocessable Entity)"
+        );
+        let error = g.remove("p", &auth, scope, 7).await.unwrap_err();
+        assert!(!refused(&error));
+        assert_eq!(
+            error.to_string(),
+            "GitHub API error (503 Service Unavailable)"
+        );
+        let error = g.remove("p", &auth, scope, 7).await.unwrap_err();
+        assert!(!refused(&error));
+        assert!(error.to_string().contains("permission"));
+        assert!(!error.to_string().contains("Resource not accessible"));
+        server.await.unwrap();
     }
     #[tokio::test]
     async fn scope_errors_do_not_block_other_scopes_sharing_a_credential() {
