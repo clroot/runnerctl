@@ -1,6 +1,6 @@
 # Releases and runner maintenance
 
-The CLI is distributed through crates.io and the [clroot/tap](https://github.com/clroot/homebrew-tap) Homebrew tap, whose formula builds from the tagged source. Runner images are distributed through GHCR using the matching CLI tag (`ghcr.io/clroot/runnerctl-runner:v0.4.5`). No downloadable CLI binaries are produced.
+The CLI is distributed through crates.io and the [clroot/tap](https://github.com/clroot/homebrew-tap) Homebrew tap, whose formula builds from the tagged source. Runner images are distributed through GHCR using the matching CLI tag (`ghcr.io/clroot/runnerctl-runner:v0.4.6`). No downloadable CLI binaries are produced.
 
 ## Publish
 
