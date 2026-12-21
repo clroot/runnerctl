@@ -202,6 +202,14 @@ fn validate_reference(reference: &str) -> Result<()> {
     }
     Ok(())
 }
+pub fn format_limits(cpus: Option<f64>, memory: Option<&str>) -> String {
+    match (cpus, memory) {
+        (Some(cpus), Some(memory)) => format!("cpus {cpus}, memory {memory}"),
+        (Some(cpus), None) => format!("cpus {cpus}, memory unlimited"),
+        (None, Some(memory)) => format!("cpus unlimited, memory {memory}"),
+        (None, None) => "unlimited".into(),
+    }
+}
 pub fn memory_bytes(s: &str) -> Result<u64> {
     let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let value: u64 = s[..split]
@@ -721,6 +729,16 @@ mod tests {
         for value in ["/repo", "owner/../repo", "owner/repo?query", "owner/.."] {
             assert!(!valid_repo(value));
         }
+    }
+    #[test]
+    fn format_limits_covers_all_combinations() {
+        assert_eq!(format_limits(None, None), "unlimited");
+        assert_eq!(format_limits(Some(2.0), Some("2g")), "cpus 2, memory 2g");
+        assert_eq!(format_limits(Some(0.5), None), "cpus 0.5, memory unlimited");
+        assert_eq!(
+            format_limits(None, Some("512m")),
+            "cpus unlimited, memory 512m"
+        );
     }
     #[test]
     fn legacy_auth_and_pool_settings_deserialize_without_new_fields() {

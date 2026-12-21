@@ -2,6 +2,14 @@ use crate::config::{AppAuth, Pool};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldUpdate<T> {
+    #[default]
+    Keep,
+    Set(T),
+    Clear,
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Request {
@@ -28,6 +36,13 @@ pub enum Request {
     Scale {
         pool: String,
         replicas: u32,
+    },
+    Update {
+        pool: String,
+        #[serde(default)]
+        cpus: FieldUpdate<f64>,
+        #[serde(default)]
+        memory: FieldUpdate<String>,
     },
     Remove {
         pool: String,
@@ -58,7 +73,11 @@ impl Request {
     pub fn changes_config(&self) -> bool {
         matches!(
             self,
-            Self::Add { .. } | Self::Scale { .. } | Self::Upgrade { .. } | Self::Auth { .. }
+            Self::Add { .. }
+                | Self::Scale { .. }
+                | Self::Update { .. }
+                | Self::Upgrade { .. }
+                | Self::Auth { .. }
         )
     }
 }
