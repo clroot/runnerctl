@@ -17,7 +17,7 @@ mod windows;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use config::{AppAuth, Auth, Config, Paths, Pool};
-use protocol::Request;
+use protocol::{FieldUpdate, Request};
 use serde_json::Value;
 use std::{fs, path::PathBuf, time::Duration};
 
@@ -73,7 +73,7 @@ enum Cmd {
     Stop {
         #[command(flatten)]
         target: Target,
-        #[arg(long)]
+        #[arg(long, short)]
         force: bool,
         #[command(flatten)]
         wait: WaitArgs,
@@ -83,7 +83,7 @@ enum Cmd {
         #[command(flatten)]
         target: Target,
         /// Terminate existing runners now; running jobs may be interrupted
-        #[arg(long)]
+        #[arg(long, short)]
         force: bool,
         #[command(flatten)]
         wait: WaitArgs,
@@ -201,9 +201,31 @@ enum PoolCmd {
     Show {
         name: String,
     },
+    /// Update CPU or memory limits for each runner container in an existing pool
+    #[command(group(
+        clap::ArgGroup::new("changes")
+            .required(true)
+            .multiple(true)
+            .args(["cpus", "no_cpus", "memory", "no_memory"])
+    ))]
+    Update {
+        name: String,
+        /// CPU quota for each runner container (for example 2 or 0.5)
+        #[arg(long, conflicts_with = "no_cpus")]
+        cpus: Option<f64>,
+        /// Remove the CPU quota from this pool
+        #[arg(long)]
+        no_cpus: bool,
+        /// Memory limit for each runner container (for example 2g or 512m)
+        #[arg(long, conflicts_with = "no_memory")]
+        memory: Option<String>,
+        /// Remove the memory limit from this pool
+        #[arg(long)]
+        no_memory: bool,
+    },
     Remove {
         name: String,
-        #[arg(long)]
+        #[arg(long, short)]
         force: bool,
         #[command(flatten)]
         wait: WaitArgs,
@@ -423,6 +445,29 @@ async fn run() -> Result<()> {
             },
             PoolCmd::List => Request::Status { pool: None },
             PoolCmd::Show { name } => Request::Status { pool: Some(name) },
+            PoolCmd::Update {
+                name,
+                cpus,
+                no_cpus,
+                memory,
+                no_memory,
+            } => Request::Update {
+                pool: name,
+                cpus: if no_cpus {
+                    FieldUpdate::Clear
+                } else if let Some(v) = cpus {
+                    FieldUpdate::Set(v)
+                } else {
+                    FieldUpdate::Keep
+                },
+                memory: if no_memory {
+                    FieldUpdate::Clear
+                } else if let Some(v) = memory {
+                    FieldUpdate::Set(v)
+                } else {
+                    FieldUpdate::Keep
+                },
+            },
             PoolCmd::Remove { name, force, wait } => {
                 if wait.wait {
                     waiting = Some((vec![name.clone()], Goal::Removed, wait.timeout));
@@ -595,6 +640,13 @@ async fn run() -> Result<()> {
                     p["config"]["image"].as_str().unwrap_or(""),
                     p["config"]["labels"],
                     p["config"]["runner_group"].as_str().unwrap_or("")
+                );
+                println!(
+                    "  limits: {}",
+                    config::format_limits(
+                        p["config"]["cpus"].as_f64(),
+                        p["config"]["memory"].as_str(),
+                    )
                 );
                 for r in p["runners"].as_array().unwrap() {
                     println!(

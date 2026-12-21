@@ -3,7 +3,7 @@ use crate::{
     docker::Docker,
     github::{self, Github, RemoteRunner},
     ipc,
-    protocol::{Request, Response},
+    protocol::{FieldUpdate, Request, Response},
     state::{PoolState, RetryScope, Run, State, Store, now},
 };
 use anyhow::{Context, Result, anyhow, ensure};
@@ -300,6 +300,48 @@ impl Engine {
                 Ok(
                     json!({"pool":pool,"replicas":replicas,"message":"Capacity updated. Excess runners drain after their next job; stopped pools remain stopped."}),
                 )
+            }
+            Request::Update { pool, cpus, memory } => {
+                let mut next = self.state.config.clone();
+                let p = next
+                    .pools
+                    .iter_mut()
+                    .find(|p| p.name == pool)
+                    .context("unknown pool")?;
+                ensure!(!self.state.pools[&pool].deleting, "pool is being deleted");
+                let prev_cpus = p.cpus;
+                let prev_memory = p.memory.clone();
+                match cpus {
+                    FieldUpdate::Keep => {}
+                    FieldUpdate::Set(v) => p.cpus = Some(v),
+                    FieldUpdate::Clear => p.cpus = None,
+                }
+                match memory {
+                    FieldUpdate::Keep => {}
+                    FieldUpdate::Set(v) => p.memory = Some(v),
+                    FieldUpdate::Clear => p.memory = None,
+                }
+                let changed = prev_cpus != p.cpus || prev_memory != p.memory;
+                let next_cpus = p.cpus;
+                let next_memory = p.memory.clone();
+                next.validate()?;
+                if changed {
+                    self.state.pools.get_mut(&pool).unwrap().generation += 1;
+                    self.commit_config(next)?;
+                    self.mark_retiring(&pool);
+                    self.save()?;
+                }
+                Ok(json!({
+                    "pool": pool,
+                    "cpus": next_cpus,
+                    "memory": next_memory,
+                    "changed": changed,
+                    "message": if changed {
+                        "Resource limits updated. Existing runners drain after their next job; replacements use the new limits."
+                    } else {
+                        "Resource limits unchanged."
+                    },
+                }))
             }
             Request::Upgrade { pool, image } => {
                 let mut next = self.state.config.clone();
@@ -1528,6 +1570,128 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(e.state.config.pools[0].replicas, 5);
+    }
+    #[tokio::test]
+    async fn update_resource_limits_bumps_generation_and_validates() {
+        let (_dir, mut e) = fixture();
+        let mut run = test_run(&e, 0, "idle");
+        run.generation = e.state.pools["validate"].generation;
+        e.state.runs.insert(run.id.clone(), run.clone());
+        e.save().unwrap();
+        let before_gen = e.state.pools["validate"].generation;
+        let before_rev = e.state.revision;
+
+        // Setting limits persists to state & config.toml, bumps generation, and retires runs.
+        let reply = e
+            .handle(Request::Update {
+                pool: "validate".into(),
+                cpus: FieldUpdate::Set(1.5),
+                memory: FieldUpdate::Set("512m".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply["changed"], true);
+        assert_eq!(reply["cpus"], 1.5);
+        assert_eq!(reply["memory"], "512m");
+        assert_eq!(e.state.pools["validate"].generation, before_gen + 1);
+        assert_eq!(e.state.revision, before_rev + 1);
+        assert_eq!(e.state.config.pools[0].cpus, Some(1.5));
+        assert_eq!(e.state.config.pools[0].memory.as_deref(), Some("512m"));
+        assert!(e.state.runs[&run.id].retiring);
+        let parsed = Config::parse(&fs::read_to_string(e.paths.config()).unwrap()).unwrap();
+        assert_eq!(parsed.pools[0].cpus, Some(1.5));
+        assert_eq!(parsed.pools[0].memory.as_deref(), Some("512m"));
+
+        // Identical values are a no-op.
+        let mut run2 = test_run(&e, 0, "busy");
+        run2.id = "run-0-busy-2".into();
+        run2.generation = e.state.pools["validate"].generation;
+        e.state.runs.insert(run2.id.clone(), run2.clone());
+        e.save().unwrap();
+        let rev_after_set = e.state.revision;
+        let gen_after_set = e.state.pools["validate"].generation;
+        let reply = e
+            .handle(Request::Update {
+                pool: "validate".into(),
+                cpus: FieldUpdate::Set(1.5),
+                memory: FieldUpdate::Keep,
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply["changed"], false);
+        assert_eq!(e.state.pools["validate"].generation, gen_after_set);
+        assert_eq!(e.state.revision, rev_after_set);
+        assert!(!e.state.runs[&run2.id].retiring);
+
+        // Clearing limits removes them and bumps generation.
+        let reply = e
+            .handle(Request::Update {
+                pool: "validate".into(),
+                cpus: FieldUpdate::Clear,
+                memory: FieldUpdate::Clear,
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply["changed"], true);
+        assert!(reply["cpus"].is_null());
+        assert!(reply["memory"].is_null());
+        assert_eq!(e.state.pools["validate"].generation, gen_after_set + 1);
+        assert!(e.state.config.pools[0].cpus.is_none());
+        assert!(e.state.config.pools[0].memory.is_none());
+        assert!(e.state.runs[&run2.id].retiring);
+
+        // Invalid values, unknown pool, deleting pool, and dirty config are rejected cleanly.
+        let prev_file = fs::read_to_string(e.paths.config()).unwrap();
+        let prev_rev = e.state.revision;
+        for req in [
+            Request::Update {
+                pool: "validate".into(),
+                cpus: FieldUpdate::Set(0.0),
+                memory: FieldUpdate::Keep,
+            },
+            Request::Update {
+                pool: "validate".into(),
+                cpus: FieldUpdate::Keep,
+                memory: FieldUpdate::Set("5m".into()),
+            },
+            Request::Update {
+                pool: "missing".into(),
+                cpus: FieldUpdate::Set(2.0),
+                memory: FieldUpdate::Keep,
+            },
+        ] {
+            assert!(e.handle(req).await.is_err());
+        }
+        assert_eq!(e.state.revision, prev_rev);
+        assert_eq!(fs::read_to_string(e.paths.config()).unwrap(), prev_file);
+
+        e.handle(Request::Remove {
+            pool: "build".into(),
+            force: false,
+        })
+        .await
+        .unwrap();
+        assert!(
+            e.handle(Request::Update {
+                pool: "build".into(),
+                cpus: FieldUpdate::Set(1.0),
+                memory: FieldUpdate::Keep,
+            })
+            .await
+            .is_err()
+        );
+
+        let dirty = format!("{prev_file}\n# unapplied edit\n");
+        config::atomic_write(&e.paths.config(), dirty.as_bytes()).unwrap();
+        assert!(
+            e.handle(Request::Update {
+                pool: "validate".into(),
+                cpus: FieldUpdate::Set(1.0),
+                memory: FieldUpdate::Keep,
+            })
+            .await
+            .is_err()
+        );
     }
     #[tokio::test]
     async fn env_changes_start_a_new_runner_generation() {

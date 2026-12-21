@@ -16,18 +16,19 @@ Manual edits take effect after `config apply`. Other configuration edits are rej
 
 Organization and repository pools can coexist. Set exactly one of `organization` or `repository = "OWNER/REPO"`. Repository pools use GitHub's repository runner endpoints and do not support custom runner groups. Changing scope or authentication profile requires the old pool to be stopped and completely cleaned up. Image, label, group, Docker access, network, CPU, memory, or environment changes create a new runner generation.
 
-`cpus = 2.0` and `memory = "2g"` set limits on each runner container. Memory accepts an integer byte count or b/k/m/g suffix (binary multiples); the minimum is 6 MiB. These limits do not constrain sibling containers or the host Docker daemon. Use workflow container/service `options` for their limits.
+`cpus = 2.0` and `memory = "2g"` set limits on each runner container. Memory accepts an integer byte count or b/k/m/g suffix (binary multiples); the minimum is 6 MiB. These limits do not constrain sibling containers or the host Docker daemon. Use workflow container/service `options` for their limits. To change or remove limits on an existing pool from the CLI, run `runnerctl pool update POOL --cpus 2 --memory 2g` or pass `--no-cpus` / `--no-memory`. Changing limits starts a new runner generation so existing runners drain before replacements use the new values.
 
 ## Draining and waiting
 
 | Command | New replacements | Existing runners |
 | --- | --- | --- |
 | `stop POOL` | Disabled | Finish their next/current job, then clean up |
-| `restart POOL` | Start right away with a new generation; backoff cleared | Every runner drains (`--force` terminates them) |
+| `restart POOL` | Start right away with a new generation; backoff cleared | Every runner drains (`--force` / `-f` terminates them) |
 | `scale POOL N` | Maintain N when running | Excess runners drain |
+| `update POOL` | Maintain N when running; new limits apply to replacements | Previous generation drains when limits change |
 | `upgrade --pool POOL --image IMAGE` | Use the new image | Previous generation drains |
-| `pool remove POOL` | Disabled | Drain and delete the pool after cleanup |
-| `stop POOL --force` | Disabled | Explicitly terminate containers; jobs can be interrupted |
+| `pool remove POOL` | Disabled | Drain and delete the pool after cleanup (`--force` / `-f` terminates them) |
+| `stop POOL --force` (`-f`) | Disabled | Explicitly terminate containers; jobs can be interrupted |
 
 Idle runners can accept one more job during drain. A GitHub idle observation cannot eliminate the race with job assignment, so the manager does not force-kill on that observation. Status reports `waiting_for_next_job`, `job_in_progress`, or `awaiting_observation_or_cleanup` for draining runners.
 

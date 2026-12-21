@@ -240,3 +240,107 @@ fn cli_tui_requires_a_terminal() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("needs an interactive terminal"));
 }
+
+#[test]
+fn cli_force_short_flag_works_on_stop_restart_and_remove() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = dir.path();
+    cmd(h).args(["init", "--org", "example"]).assert().success();
+    cmd(h)
+        .args([
+            "pool", "add", "build", "--org", "example", "--auth", "example", "--labels", "build",
+        ])
+        .assert()
+        .success();
+    for args in [
+        vec!["--json", "stop", "build", "-f"],
+        vec!["--json", "restart", "build", "-f"],
+        vec!["--json", "pool", "remove", "build", "-f"],
+    ] {
+        let out = cmd(h).args(&args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(value["mode"], "force", "{args:?}: {value}");
+    }
+}
+
+#[test]
+fn cli_pool_update_and_status_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = dir.path();
+    cmd(h).args(["init", "--org", "example"]).assert().success();
+    cmd(h)
+        .args([
+            "pool", "add", "build", "--org", "example", "--auth", "example", "--labels", "build",
+        ])
+        .assert()
+        .success();
+
+    let show = cmd(h).args(["pool", "show", "build"]).output().unwrap();
+    assert!(show.status.success());
+    assert!(
+        String::from_utf8_lossy(&show.stdout).contains("  limits: unlimited"),
+        "{}",
+        String::from_utf8_lossy(&show.stdout)
+    );
+
+    // Reject empty updates, conflicts, and invalid values.
+    for args in [
+        vec!["pool", "update", "build"],
+        vec!["pool", "update", "build", "--cpus", "1", "--no-cpus"],
+        vec!["pool", "update", "build", "--memory", "1g", "--no-memory"],
+        vec!["pool", "update", "build", "--cpus", "0"],
+        vec!["pool", "update", "build", "--memory", "5m"],
+    ] {
+        cmd(h).args(&args).assert().failure();
+    }
+
+    let out = cmd(h)
+        .args([
+            "--json", "pool", "update", "build", "--cpus", "2", "--memory", "2g",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["changed"], true);
+    assert_eq!(value["cpus"], 2.0);
+    assert_eq!(value["memory"], "2g");
+
+    let status = cmd(h).args(["status", "--pool", "build"]).output().unwrap();
+    assert!(status.status.success());
+    assert!(
+        String::from_utf8_lossy(&status.stdout).contains("  limits: cpus 2, memory 2g"),
+        "{}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+
+    let out = cmd(h)
+        .args(["--json", "pool", "update", "build", "--no-cpus"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let show = cmd(h).args(["pool", "show", "build"]).output().unwrap();
+    assert!(show.status.success());
+    assert!(
+        String::from_utf8_lossy(&show.stdout).contains("  limits: cpus unlimited, memory 2g"),
+        "{}",
+        String::from_utf8_lossy(&show.stdout)
+    );
+
+    cmd(h)
+        .args(["pool", "update", "build", "--no-memory"])
+        .assert()
+        .success();
+    let show = cmd(h).args(["pool", "show", "build"]).output().unwrap();
+    assert!(show.status.success());
+    assert!(
+        String::from_utf8_lossy(&show.stdout).contains("  limits: unlimited"),
+        "{}",
+        String::from_utf8_lossy(&show.stdout)
+    );
+}

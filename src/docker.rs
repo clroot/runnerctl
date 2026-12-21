@@ -460,6 +460,19 @@ mod tests {
         );
     }
     #[test]
+    fn resource_limits_are_passed_to_docker_create_only_when_set() {
+        let paths = Paths::new(std::env::temp_dir().join("runnerctl-args-test")).unwrap();
+        let mut run = run(false);
+        let unlimited = Docker::create_args("manager", &run, &paths).unwrap();
+        assert!(!unlimited.iter().any(|a| a == "--cpus" || a == "--memory"));
+
+        run.pool.cpus = Some(1.5);
+        run.pool.memory = Some("512m".into());
+        let limited = Docker::create_args("manager", &run, &paths).unwrap();
+        assert!(limited.windows(2).any(|w| w == ["--cpus", "1.5"]));
+        assert!(limited.windows(2).any(|w| w == ["--memory", "512m"]));
+    }
+    #[test]
     fn pool_env_reaches_runner_containers_as_env_args() {
         let paths = Paths::new(std::env::temp_dir().join("runnerctl-args-test")).unwrap();
         let mut run = run(false);

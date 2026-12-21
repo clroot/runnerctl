@@ -106,9 +106,9 @@ runnerctl logs RUNNER_ID --pool ci --follow
 runnerctl pool remove ci --wait --timeout 5m
 ```
 
-**Normal stop drains runners.** Replacements stop immediately, busy jobs finish, and idle runners can accept one final job before removal. `--wait` waits for cleanup; its timeout never escalates to cancellation. Use `--force` when you explicitly want to terminate existing work. Status explains whether draining runners are waiting for a job, finishing a job, or awaiting cleanup.
+**Normal stop drains runners.** Replacements stop immediately, busy jobs finish, and idle runners can accept one final job before removal. `--wait` waits for cleanup; its timeout never escalates to cancellation. Use `--force` (`-f`) when you explicitly want to terminate existing work. Status explains whether draining runners are waiting for a job, finishing a job, or awaiting cleanup.
 
-`restart` replaces every runner of a pool without a stop in between: the pool keeps running (or starts, if it was stopped), failure backoff is cleared, and existing runners drain the same way as `stop`, each replaced by a new one once it exits. `--force` terminates them instead, and `--wait` returns once only replacement runners remain and the target count is online.
+`restart` replaces every runner of a pool without a stop in between: the pool keeps running (or starts, if it was stopped), failure backoff is cleared, and existing runners drain the same way as `stop`, each replaced by a new one once it exits. `--force` (`-f`) terminates them instead, and `--wait` returns once only replacement runners remain and the target count is online.
 
 `runnerctl tui` opens a terminal dashboard that works over SSH too. It refreshes pool and runner status every second and lets you start, stop, restart, and scale the selected pool, follow a runner's logs, and run doctor checks. Stopping and restarting ask for confirmation. Press `?` for the keys. When the manager is stopped, the dashboard shows the saved state and picks up live status again once the manager starts.
 
@@ -117,9 +117,11 @@ To enable Docker builds, job containers, and services, create a pool with `--doc
 ```bash
 runnerctl pool add build --org YOUR_ORG --auth YOUR_ORG --labels build \
   --replicas 2 --docker-socket --cpus 2 --memory 2g
+runnerctl pool update build --cpus 4 --memory 4g
+runnerctl pool update build --no-cpus --no-memory
 ```
 
-CPU and memory limits apply to each runner container. Sibling job/service containers and Docker builds use the host daemon and need their own resource limits.
+CPU and memory limits apply to each runner container. Sibling job/service containers and Docker builds use the host daemon and need their own resource limits. Single-pool `status`, `pool show`, and `tui` display the configured limits.
 
 ## Documentation
 

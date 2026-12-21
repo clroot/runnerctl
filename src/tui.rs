@@ -163,6 +163,8 @@ struct PoolConfig {
     image: String,
     labels: Vec<String>,
     runner_group: String,
+    cpus: Option<f64>,
+    memory: Option<String>,
 }
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
@@ -851,6 +853,10 @@ fn draw_detail(f: &mut Frame, app: &App, area: Rect) {
         field("image", pool.config.image.clone()),
         field("labels", pool.config.labels.join(", ")),
         field("group", pool.config.runner_group.clone()),
+        field(
+            "limits",
+            crate::config::format_limits(pool.config.cpus, pool.config.memory.as_deref()),
+        ),
     ];
     if let Some(error) = &pool.error {
         info.push(Line::from(vec![
@@ -1194,6 +1200,21 @@ mod tests {
         ] {
             assert!(text.contains(expected), "missing {expected}:\n{text}");
         }
+        assert!(
+            text.contains("limits  unlimited"),
+            "missing default limits:\n{text}"
+        );
+        app.apply(Outcome::Status(Ok(Some(json!({"revision":4,"pools":[
+            {"name":"validate","target":"example","intent":"running","replicas":2,
+             "active":0,"idle":0,"busy":0,"starting":0,"unknown":0,"draining":0,"error":null,
+             "config":{"image":"img:1","labels":["ci"],"runner_group":"Default","cpus":2.0,"memory":"2g"},
+             "runners":[]}
+        ]})))));
+        let text = screen(&app);
+        assert!(
+            text.contains("limits  cpus 2, memory 2g"),
+            "missing configured limits:\n{text}"
+        );
         app.on_key(key('d'));
         app.apply(Outcome::Doctor(Ok(Some(json!({"checks":[
             {"check":"docker","ok":true},
