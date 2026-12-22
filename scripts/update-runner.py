@@ -43,8 +43,8 @@ def main():
         raise RuntimeError("expected a stable runner release")
     assets = {asset["name"]: asset.get("digest", "") for asset in release["assets"]}
     digests = {}
-    for arch in ("x64", "arm64", "arm"):
-        digest = assets[f"actions-runner-linux-{arch}-{version}.tar.gz"]
+    for arch in ("x64", "arm64"):
+        digest = assets.get(f"actions-runner-linux-{arch}-{version}.tar.gz", "")
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
             raise RuntimeError(f"GitHub archive digest unavailable for {arch}; verify it before updating")
         digests[arch] = digest.removeprefix("sha256:")

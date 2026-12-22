@@ -1,9 +1,8 @@
 {
-  "version": "2.338.2",
-  "published_at": "2026-10-26T14:45:12Z",
+  "version": "2.339.1",
+  "published_at": "2026-12-16T14:41:58Z",
   "sha256": {
-    "x64": "baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40",
-    "arm64": "670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945",
-    "arm": "9677d6171f2c60040efc9111c4e7dd34fdd714cd7b24b171a7925eba7d09c5fa"
+    "x64": "54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f",
+    "arm64": "e281e58381a03c67a5f4387b0323ac57c879e24872a46e14570b1ef0690f49d0"
   }
 }

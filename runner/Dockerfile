@@ -1,6 +1,6 @@
 FROM ubuntu:24.04
 
-ARG RUNNER_VERSION=2.338.2
+ARG RUNNER_VERSION=2.339.1
 ARG TARGETARCH
 ARG RUNNER_SHA256
 LABEL io.runnerctl.runner.version=$RUNNER_VERSION
@@ -84,18 +84,16 @@ RUN BUILD_ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
     && case "${BUILD_ARCH}" in \
       amd64) RUNNER_ARCH=x64 ;; \
       arm64) RUNNER_ARCH=arm64 ;; \
-      arm|armhf) RUNNER_ARCH=arm ;; \
       x64) RUNNER_ARCH=x64 ;; \
       *) echo "Unsupported TARGETARCH: ${BUILD_ARCH}" >&2; exit 1 ;; \
     esac \
     && curl -fsSL --retry 8 --retry-all-errors --retry-delay 15 -o runner.tar.gz \
     "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-linux-${RUNNER_ARCH}-${RUNNER_VERSION}.tar.gz" \
     && if [ -z "${RUNNER_SHA256}" ]; then \
-      test "${RUNNER_VERSION}" = "2.338.2"; \
+      test "${RUNNER_VERSION}" = "2.339.1"; \
       case "${RUNNER_ARCH}" in \
-        x64) RUNNER_SHA256=baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40 ;; \
-        arm64) RUNNER_SHA256=670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945 ;; \
-        arm) RUNNER_SHA256=9677d6171f2c60040efc9111c4e7dd34fdd714cd7b24b171a7925eba7d09c5fa ;; \
+        x64) RUNNER_SHA256=54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f ;; \
+        arm64) RUNNER_SHA256=e281e58381a03c67a5f4387b0323ac57c879e24872a46e14570b1ef0690f49d0 ;; \
       esac; \
     fi \
     && echo "${RUNNER_SHA256}  runner.tar.gz" | sha256sum --check --strict \
