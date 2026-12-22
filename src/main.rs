@@ -3,6 +3,7 @@ compile_error!("runnerctl supports Linux, macOS and Windows");
 
 mod config;
 mod docker;
+mod docker_cli;
 mod github;
 mod image;
 mod ipc;

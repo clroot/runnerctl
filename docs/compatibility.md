@@ -1,6 +1,6 @@
 # Workflow compatibility
 
-The bundled image is a small Ubuntu runner environment, not a copy of the GitHub-hosted tool cache. Install additional language toolchains in a derived image or use setup actions. Runners are Linux containers. The manager runs on Linux, on macOS, and on Windows in Command Prompt, PowerShell or WSL2, and needs a Docker daemon that can bind-mount its home directory; see [platforms](platforms.md).
+The bundled image is a small Ubuntu runner environment, not a copy of the GitHub-hosted tool cache. Install additional language toolchains in a derived image or use setup actions. Runners are Linux containers. The manager runs on Linux, on macOS, and on Windows in Command Prompt, PowerShell or WSL2, and needs a Docker daemon that can bind-mount its home directory, except with Docker Desktop's Windows CLI, where runners use Docker volumes; see [platforms](platforms.md).
 
 ## Validation record
 
@@ -22,6 +22,9 @@ On 2026-10-22, the local checks passed on macOS 26.6 (Apple silicon, arm64) with
 | macOS | Docker Desktop | Not run | Not run |
 | Windows amd64, WSL2 | Docker Desktop 4.95.0, host networking | Passed (2026-10-22) | Passed (2026-10-22) |
 | Windows amd64, native | Docker Desktop 4.95.0, host networking | Passed (2026-10-22) | Passed (2026-10-22) |
+| Windows amd64, WSL2 and native | Docker Desktop 4.103.0, Docker VMM, host networking | Passed (2026-12-22) | Not run |
+
+On 2026-12-22, runners in Docker volumes passed the Docker lifecycle, recovery and workspace sharing tests on Windows 11 (build 26300) with Docker Desktop 4.103.0 and Docker VMM, both natively and from a Fedora WSL2 distribution, as did `tests\docker-socket.ps1`. A host-network container reached a random published port on `localhost`, and a bridge container reached it through `host.docker.internal`. Twelve Docker socket runners managed from WSL2 registered with GitHub and came online. The native results of 2026-10-22 below used bind mounts, which native Windows no longer uses; the real GitHub suite has not run with volumes.
 
 On 2026-10-22, Windows 11 (build 26300, amd64) with Docker Desktop 4.95.0 (Docker Engine 29.8.2, WSL 2 backend) ran both Windows setups with Actions runner 2.338.0. In a Fedora WSL2 distribution, the Docker lifecycle and recovery tests, the entrypoint smoke test and the Docker socket test passed. With runnerctl built for Windows, the unit tests, including the access control checks, the Docker lifecycle and recovery tests and `tests\docker-socket.ps1` passed. A PowerShell and Command Prompt session ran the CLI against the manager's named pipe, `doctor`, `service install`, reinstall and `service uninstall`.
 

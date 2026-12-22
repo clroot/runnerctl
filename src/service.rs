@@ -53,12 +53,8 @@ mod systemd {
                 .replace('$', "$$")
         ))
     }
-    fn wsl() -> bool {
-        std::env::var_os("WSL_DISTRO_NAME").is_some()
-            || std::path::Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists()
-    }
     fn systemctl(args: &[&str]) -> Result<()> {
-        let hint = if wsl() {
+        let hint = if crate::docker_cli::wsl() {
             "; on WSL, set [boot] systemd=true in /etc/wsl.conf and run wsl.exe --shutdown"
         } else {
             ""

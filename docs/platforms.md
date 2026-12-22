@@ -42,7 +42,7 @@ Windows has two setups, both with Docker Desktop in Linux containers mode: runne
 
 ### WSL2
 
-Run runnerctl inside a WSL2 Linux distribution, with Docker Desktop's WSL integration as its Docker host.
+Run runnerctl inside a WSL2 Linux distribution, with Docker Desktop's WSL integration as its Docker host. This section describes the WSL 2 engine; for the other engine, see [Docker VMM](#docker-vmm).
 
 1. Install a WSL2 distribution such as Ubuntu and Docker Desktop 4.30 or later. Enable the distribution in Settings > Resources > WSL integration. Docker Desktop 4.28 and 4.29 broke workspace bind mounts made from inside containers, which `--docker-socket` pools rely on.
 2. Enable systemd in the distribution. Add this to `/etc/wsl.conf`, run `wsl.exe --shutdown` from Windows, and reopen the distribution:
@@ -84,7 +84,7 @@ Without the override, Testcontainers connects to the bridge gateway (`172.17.0.1
 
 ### Windows in Command Prompt or PowerShell
 
-1. Install Docker Desktop 4.30 or later with the WSL 2 backend and keep it in Linux containers mode.
+1. Install Docker Desktop 4.30 or later and keep it in Linux containers mode. For its VM engine, see [Docker VMM](#docker-vmm).
 2. Install Rust/Cargo 1.85 or later with [rustup](https://rustup.rs) and the Visual Studio C++ build tools it offers, then run `cargo install runnerctl --locked` and `runnerctl image pull`.
 3. Follow the [first runner](../README.md#your-first-runner) steps in Command Prompt or PowerShell.
 
@@ -106,7 +106,37 @@ The CLI reaches the manager through a named pipe that only you and SYSTEM can op
 - Creating the task does not need administrator rights.
 - `service uninstall` stops and disables the task and keeps it. `schtasks /delete /tn runnerctl-manager /f` removes it.
 
-`--docker-socket` pools work as with WSL2. Docker Desktop mounts local drives in its VM at `/run/desktop/mnt/host/<drive>`, so runnerctl gives the runner its workspace at that path, for example `/run/desktop/mnt/host/c/Users/me/AppData/Local/runnerctl/runs/...`, and containers that jobs start see the same files. Keep `--home` on a local drive. The runner cannot start shell steps from a path with spaces, so if your user name contains a space, use a home such as `C:\runnerctl`. Files that containers create belong to your Windows user, so cleanup needs no ownership repair. Each runner copies its runtime, about 700 MB, into its workspace through Docker Desktop's file sharing, so a new runner takes a few minutes to come online, longer than on Linux or WSL2. Keep idle replicas available so jobs do not wait for it.
+Runners keep their token, and with `--docker-socket` their runtime and workspace, in Docker volumes named after the runner, with the WSL 2 engine and with Docker VMM. Nothing is bind-mounted from Windows, so no folder has to be shared and `--home` can contain spaces. `--docker-socket` pools give jobs the volume's path in Docker Desktop's VM, for example `/var/lib/docker/volumes/rc-...-runtime/_data`, and containers that jobs start see the same files. The volumes are removed with the runner. `runnerctl doctor` checks this path as `docker:volume` when a Docker socket pool exists.
+
+### Docker VMM
+
+[Docker VMM](https://docs.docker.com/desktop/features/vmm/) runs containers in a VM separate from WSL. It leaves WSL distributions without a Docker socket and cannot bind-mount files stored in them. When runnerctl in a WSL2 distribution finds no Docker socket, it runs Docker Desktop's `docker.exe` instead and keeps runners in Docker volumes, as on native Windows. `--home` stays where it is. This needs WSL interop, which is on by default. A distribution with its own Docker Engine, or with `DOCKER_HOST` or `DOCKER_CONTEXT` set, is left alone.
+
+The local checks pass with Docker VMM, and runners register and come online; the real GitHub suite has not run on it. See [compatibility](compatibility.md).
+
+To switch:
+
+1. Drain the pools while the old engine still runs: `runnerctl stop --all --wait --timeout 30m`. An idle runner can wait for one last job; add `--force` to end it. Containers left behind stay on the old engine's disk, and count toward `max_runners` if you switch back.
+2. A per-user Docker Desktop installation cannot enable Windows Hypervisor Platform. If it is off, run this as administrator and restart Windows: `Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All`.
+3. In Docker Desktop, choose Settings > General > Virtual Machine Manager > Docker VMM. Set CPU and memory under Settings > VM resources; `.wslconfig` no longer applies to containers.
+4. Images, containers and volumes do not move between engines. Pull or build the pools' images again: `runnerctl image pull`, plus any other image that `runnerctl pool list` shows. Back up databases in other containers before switching.
+5. Run `runnerctl doctor`, then `runnerctl start --all`.
+
+Ports that containers publish open on Windows. With WSL's default NAT networking, programs in a distribution no longer reach them at `localhost`, unlike with the WSL 2 engine; turn on WSL's [mirrored networking](https://learn.microsoft.com/windows/wsl/networking#mirrored-mode-networking) to reach them there again. Add this to `%UserProfile%\.wslconfig`, run `wsl --shutdown` from Windows, and reopen the distribution:
+
+```ini
+[wsl2]
+networkingMode=mirrored
+```
+
+Runners are not affected by either mode.
+
+runnerctl looks for `docker.exe` on `PATH` and in Docker Desktop's default folders on `C:`. For another location, set `RUNNERCTL_DOCKER` to its full path for both the CLI and the service, for example with `systemctl --user edit runnerctl.service`:
+
+```ini
+[Service]
+Environment="RUNNERCTL_DOCKER=/mnt/d/Docker/resources/bin/docker.exe"
+```
 
 ## Checking a Docker setup
 
@@ -122,4 +152,6 @@ cargo test --locked docker_ -- --ignored
 
 On native Windows, run the same commands in PowerShell, with `tests\docker-socket.ps1` in place of `tests/docker-socket.sh`. The entrypoint test needs bash, so run it in WSL2 or on Linux.
 
-`tests/docker-socket.sh` checks `--docker-socket` requirements without GitHub: the non-root runner reaches the daemon, and a container it starts shares its workspace through the same host path. Then run the [real GitHub compatibility suite](../tests/README.md#real-github-compatibility-suite) with a dedicated pool.
+With Docker VMM and runnerctl in WSL2, skip the two shell scripts: they bind-mount from the distribution or need its socket. The `docker_` tests cover the same workspace sharing.
+
+`tests/docker-socket.sh` checks `--docker-socket` requirements without GitHub: the non-root runner reaches the daemon, and a container it starts shares its workspace through the same path. Then run the [real GitHub compatibility suite](../tests/README.md#real-github-compatibility-suite) with a dedicated pool.
