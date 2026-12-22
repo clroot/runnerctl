@@ -43,13 +43,22 @@ fn start_manager(home: &Path, bin: &Path, marker: &Path) -> Manager {
             "PATH",
             format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
         )
+        // In WSL2 with Docker VMM runnerctl would otherwise choose the real docker.exe.
+        .env("RUNNERCTL_DOCKER", "docker")
         .env("RUNNERCTL_TEST_MARKER", marker)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    wait_for(&home.join("manager.sock"));
-    Manager(child)
+    let manager = Manager(child);
+    // The socket file appears before the manager listens on it.
+    let socket = home.join("manager.sock");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while let Err(error) = UnixStream::connect(&socket) {
+        assert!(Instant::now() < deadline, "{}: {error}", socket.display());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    manager
 }
 fn fake_docker(bin: &Path, body: &str) {
     fs::create_dir_all(bin).unwrap();

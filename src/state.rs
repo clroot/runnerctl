@@ -1,4 +1,7 @@
-use crate::config::{Config, Pool};
+use crate::{
+    config::{Config, Pool},
+    docker_cli::Storage,
+};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -72,6 +75,8 @@ pub struct Run {
     pub force: bool,
     pub completed_job: bool,
     pub log_saved: bool,
+    #[serde(default)]
+    pub storage: Storage,
 }
 impl State {
     pub fn new(config: Config, file_hash: String) -> Self {

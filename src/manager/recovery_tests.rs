@@ -8,13 +8,13 @@ use tokio::{
     task::JoinHandle,
 };
 
-struct DockerCleanup {
-    manager_id: String,
+pub(super) struct DockerCleanup {
+    pub(super) manager_id: String,
 }
 
 impl Drop for DockerCleanup {
     fn drop(&mut self) {
-        let Ok(output) = Command::new("docker")
+        let Ok(output) = Command::new(Cli::current().program)
             .args([
                 "ps",
                 "-aq",
@@ -26,9 +26,31 @@ impl Drop for DockerCleanup {
             return;
         };
         for id in String::from_utf8_lossy(&output.stdout).split_whitespace() {
-            let _ = Command::new("docker").args(["rm", "-f", id]).output();
+            let _ = Command::new(Cli::current().program)
+                .args(["rm", "-f", id])
+                .output();
+        }
+        for id in volumes(&self.manager_id) {
+            let _ = Command::new(Cli::current().program)
+                .args(["volume", "rm", &id])
+                .output();
         }
     }
+}
+
+/// The Docker volumes of this manager's runners.
+fn volumes(manager_id: &str) -> Vec<String> {
+    let filter = format!("label=io.runnerctl.manager={manager_id}");
+    Command::new(Cli::current().program)
+        .args(["volume", "ls", "-q", "--filter", &filter])
+        .output()
+        .map(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 struct ServerCleanup(Option<JoinHandle<()>>);
@@ -111,7 +133,7 @@ async fn github_server_with(live_id: String, refuse_delete: bool) -> (String, Se
 async fn docker_command(args: Vec<String>) -> anyhow::Result<String> {
     let output = tokio::time::timeout(
         Duration::from_secs(30),
-        TokioCommand::new("docker")
+        TokioCommand::new(Cli::current().program)
             .args(&args)
             .kill_on_drop(true)
             .output(),
@@ -132,8 +154,24 @@ async fn controlled_container(
     run: &Run,
     script: &str,
 ) -> anyhow::Result<()> {
-    let bootstrap = paths.home.join("runs").join(&run.id);
-    config::secure_dir(&bootstrap)?;
+    let bootstrap = match run.storage {
+        Storage::Bind => {
+            let directory = paths.home.join("runs").join(&run.id);
+            config::secure_dir(&directory)?;
+            format!("{}:/run/runnerctl:Z", directory.display())
+        }
+        Storage::Volume => {
+            docker_command(vec![
+                "volume".into(),
+                "create".into(),
+                "--label".into(),
+                format!("io.runnerctl.manager={manager_id}"),
+                run.id.clone(),
+            ])
+            .await?;
+            format!("{}:/run/runnerctl", run.id)
+        }
+    };
     docker_command(vec![
         "create".into(),
         "--name".into(),
@@ -149,7 +187,7 @@ async fn controlled_container(
         "--label".into(),
         format!("io.runnerctl.run={}", run.id),
         "--volume".into(),
-        format!("{}:/run/runnerctl:Z", bootstrap.display()),
+        bootstrap,
         "--entrypoint".into(),
         "/bin/sh".into(),
         run.pool.image.clone(),
@@ -170,8 +208,15 @@ async fn start_container(id: &str) -> anyhow::Result<()> {
 
 async fn exit_container(id: &str) -> anyhow::Result<()> {
     start_container(id).await?;
-    docker_command(vec!["wait".into(), id.into()]).await?;
-    Ok(())
+    // Copying the runner runtime into a bind mount can take longer than one command may.
+    let mut result = Ok(String::new());
+    for _ in 0..6 {
+        result = docker_command(vec!["wait".into(), id.into()]).await;
+        if result.is_ok() {
+            break;
+        }
+    }
+    result.map(|_| ())
 }
 
 fn fixture() -> anyhow::Result<(tempfile::TempDir, Engine)> {
@@ -226,6 +271,7 @@ fn test_run(e: &Engine, id: &str, phase: &str) -> Run {
         force: false,
         completed_job: false,
         log_saved: false,
+        storage: Cli::current().storage,
     }
 }
 
@@ -256,24 +302,97 @@ async fn docker_root_owned_workspace_is_removed_after_job_completion() {
     e.state.runs.insert(id.clone(), run.clone());
     e.save().unwrap();
     let directory = e.paths.home.join("runs").join(&id);
-    config::secure_dir(&directory).unwrap();
-    Docker::create(&manager_id, &run, &e.paths).await.unwrap();
+    Docker::create(&manager_id, &run, &e.paths, "test-token")
+        .await
+        .unwrap();
     exit_container(&id).await.unwrap();
     // Docker Desktop and OrbStack file sharing map container files to the host user.
     #[cfg(target_os = "linux")]
-    {
+    if run.storage == Storage::Bind {
         use std::os::unix::fs::MetadataExt;
         let workspace = directory.join("runtime/_work/root-owned");
         assert_eq!(fs::metadata(&workspace).unwrap().uid(), 0);
     }
-    assert!(directory.join("completed").exists());
+    assert!(Docker::completed(&run, &e.paths).await.unwrap());
+    if run.storage == Storage::Volume {
+        assert!(!directory.exists(), "volume runs leave the home alone");
+        assert_eq!(
+            volumes(&manager_id),
+            vec![id.clone(), format!("{id}-runtime")]
+        );
+    }
     e.tick().await.unwrap();
     assert!(!e.state.runs.contains_key(&id));
     assert!(
         !directory.exists(),
         "completed workspaces must not leak on the host"
     );
+    assert!(volumes(&manager_id).is_empty());
     assert!(Docker::list(&manager_id).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and the local/runnerctl-test-base:1 image; see tests/README.md"]
+async fn docker_socket_runner_shares_its_workspace_with_sibling_containers() {
+    let (_dir, mut e) = fixture().unwrap();
+    let manager_id = e.state.manager_id.clone();
+    let _cleanup = DockerCleanup {
+        manager_id: manager_id.clone(),
+    };
+    let image = "local/runnerctl-test-base:1";
+    if Cli::current().storage == Storage::Volume {
+        Docker::shares_volume(image).await.unwrap();
+    }
+    e.state.config.pools[0].docker_socket = true;
+    e.state.config.pools[0].image = image.into();
+    let run = test_run(&e, &format!("rc-{}-socket", &manager_id[..8]), "starting");
+    Docker::create(&manager_id, &run, &e.paths, "test-token")
+        .await
+        .unwrap();
+    // The real runner refuses to start unless it can read each directory above its own.
+    // Replace the GitHub runner with the script that tests/docker-socket.sh runs in it.
+    let mut archive = tar::Builder::new(Vec::new());
+    for (name, body) in [
+        (
+            "config.sh",
+            "#!/usr/bin/env bash\nset -eu\ntest \"$(id -u)\" != 0\ntest ! -e /run/runnerctl/token\n[[ \" $* \" == *\" --token test-token \"* ]]\n",
+        ),
+        (
+            "run.sh",
+            "#!/usr/bin/env bash\nset -eu\ntest \"$PWD\" = \"$RUNNER_ROOT\"\nd=\"$PWD\"; while test \"$d\" != /; do ls \"$d\" >/dev/null; d=\"$(dirname \"$d\")\"; done\nmkdir -p _work/job _diag\necho diag > _diag/test.log\necho in > _work/job/input\ndocker run --rm --network none --user 0 --entrypoint /bin/sh -v \"$RUNNER_ROOT/_work/job:/job\" local/runnerctl-test-base:1 -c 'cat /job/input && echo out > /job/output'\ntest \"$(cat _work/job/output)\" = out\nbash \"$ACTIONS_RUNNER_HOOK_JOB_COMPLETED\"\n",
+        ),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o755);
+        header.set_size(body.len() as u64);
+        archive
+            .append_data(&mut header, name, body.as_bytes())
+            .unwrap();
+    }
+    let file = e.paths.home.join("runner.tar");
+    fs::write(&file, archive.into_inner().unwrap()).unwrap();
+    let status = Command::new(Cli::current().program)
+        .args([
+            "cp",
+            "-",
+            &format!("{}:/home/runner/actions-runner", run.id),
+        ])
+        .stdin(fs::File::open(&file).unwrap())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    exit_container(&run.id).await.unwrap();
+    let logs = Docker::logs(&run.id).await.unwrap();
+    assert!(Docker::completed(&run, &e.paths).await.unwrap(), "{logs}");
+    // Diagnostics stay readable through the image's link into the workspace.
+    Docker::archive(&run.id, &e.paths).await.unwrap();
+    let saved = e.paths.home.join("logs").join(format!("{}.tar", run.id));
+    assert!(fs::metadata(saved).unwrap().len() > 1024);
+    if run.storage == Storage::Bind {
+        Docker::repair_runtime_permissions(&run, &e.paths)
+            .await
+            .unwrap();
+    }
 }
 
 #[tokio::test]
@@ -317,22 +436,9 @@ async fn docker_tick_recovery_backoff_restart_and_doctor() {
         .await
         .unwrap();
     exit_container(&exited_b_id).await.unwrap();
-    assert!(
-        !e.paths
-            .home
-            .join("runs")
-            .join(&exited_a_id)
-            .join("completed")
-            .exists()
-    );
-    assert!(
-        !e.paths
-            .home
-            .join("runs")
-            .join(&exited_b_id)
-            .join("completed")
-            .exists()
-    );
+    for run in [&exited_a, &exited_b] {
+        assert!(!Docker::completed(run, &e.paths).await.unwrap());
+    }
 
     let first_tick_at = now();
     e.tick().await.unwrap();
@@ -381,6 +487,7 @@ async fn docker_tick_recovery_backoff_restart_and_doctor() {
             .iter()
             .find(|check| check["check"] == "docker:bind")
             .is_some_and(|check| check["ok"] == json!(true))
+            || e.state.runs[&live_id].storage == Storage::Volume
     );
     assert!(
         checks

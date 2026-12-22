@@ -13,6 +13,8 @@ cat > /home/runner/actions-runner/run.sh <<"SCRIPT"
 set -euo pipefail
 test "$(id -u)" != 0
 test "$PWD" = "$RUNNER_ROOT"
+# The real runner refuses to start unless it can read each directory above its own.
+d="$PWD"; while test "$d" != /; do ls "$d" >/dev/null; d="$(dirname "$d")"; done
 docker version >/dev/null
 mkdir -p _work/job
 echo from-runner > _work/job/input

@@ -1,14 +1,20 @@
 use crate::{
     config::{Network, Paths},
+    docker_cli::{Cli, Storage},
     state::Run,
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::Value;
-use std::{io::Write, path::Path, time::Duration};
-use tokio::process::Command;
+use std::{
+    io::Write,
+    path::Path,
+    process::{Output, Stdio},
+    time::Duration,
+};
+use tokio::{io::AsyncWriteExt, process::Command};
 
-// The user and group that own runner workspaces on the host. Docker Desktop on Windows
-// maps every container file to the Windows user, so root keeps the runner's defaults.
+// The user and group that own runner workspaces on the host. Files in volumes belong to the
+// runner image's own user.
 #[cfg(unix)]
 fn host_ids() -> (u32, u32) {
     unsafe { (libc::geteuid(), libc::getegid()) }
@@ -18,46 +24,35 @@ fn host_ids() -> (u32, u32) {
     (0, 0)
 }
 
-/// The path at which the Docker daemon sees a host path. Docker Desktop on Windows mounts
-/// drive C: at /run/desktop/mnt/host/c in its VM; elsewhere host paths are used as is.
-#[cfg(unix)]
-pub fn daemon_path(path: &Path) -> Result<String> {
-    Ok(path.display().to_string())
+const SOCKET: &str = "/var/run/docker.sock:/var/run/docker.sock";
+
+/// The volume with a Docker socket pool's runtime and workspace. It is separate from the
+/// bootstrap volume: the entrypoint makes that one unreadable for the runner, which must be
+/// able to read every directory above its own.
+fn runtime_volume(run: &Run) -> String {
+    format!("{}-runtime", run.id)
 }
-#[cfg(windows)]
-pub fn daemon_path(path: &Path) -> Result<String> {
-    let text = path
-        .to_str()
-        .context("Docker paths must be valid Unicode")?;
-    let text = text.strip_prefix(r"\\?\").unwrap_or(text);
-    let (drive, rest) = text
-        .split_once(":\\")
-        .filter(|(drive, _)| drive.len() == 1 && drive.chars().all(|c| c.is_ascii_alphabetic()))
-        .with_context(|| {
-            format!(
-                "{} is not on a local drive; Docker socket pools need --home on a drive such as C:",
-                path.display()
-            )
-        })?;
-    Ok(format!(
-        "/run/desktop/mnt/host/{}/{}",
-        drive.to_ascii_lowercase(),
-        rest.replace('\\', "/")
-    ))
+
+/// The registration token as docker cp reads it from stdin, readable by root only.
+fn bootstrap_archive(token: &str) -> Result<Vec<u8>> {
+    let mut archive = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o600);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_mtime(crate::state::now());
+    header.set_size(token.len() as u64);
+    archive.append_data(&mut header, "token", token.as_bytes())?;
+    Ok(archive.into_inner()?)
 }
 
 pub struct Docker;
 impl Docker {
     async fn command(args: &[String]) -> Result<Vec<u8>> {
-        let output = tokio::time::timeout(
-            Duration::from_secs(30),
-            Command::new("docker")
-                .args(args)
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .context("Docker command timed out")??;
+        Self::command_with(&Cli::current(), args, None).await
+    }
+    async fn command_with(cli: &Cli, args: &[String], input: Option<&[u8]>) -> Result<Vec<u8>> {
+        let output = Self::output(cli, args, input).await?;
         // Never include arbitrary daemon output: it can contain registration secrets.
         ensure!(
             output.status.success(),
@@ -65,6 +60,28 @@ impl Docker {
             args.first().map(String::as_str).unwrap_or("command")
         );
         Ok(output.stdout)
+    }
+    async fn output(cli: &Cli, args: &[String], input: Option<&[u8]>) -> Result<Output> {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut child = Command::new(&cli.program)
+                .args(args)
+                .stdin(if input.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()?;
+            if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+                // A command that fails early closes stdin; its exit status tells why.
+                let _ = stdin.write_all(input).await;
+            }
+            Ok(child.wait_with_output().await?)
+        })
+        .await
+        .context("Docker command timed out")?
     }
     pub async fn info() -> Result<String> {
         let out = Self::command(&[
@@ -108,6 +125,94 @@ impl Docker {
         );
         Ok(())
     }
+    /// Checks that a container started from inside a runner sees the runner's volume, as the
+    /// jobs of Docker socket pools need.
+    pub async fn shares_volume(image: &str) -> Result<()> {
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let name = format!("runnerctl-probe-{nonce}");
+        let cli = Cli::current();
+        let result = async {
+            let mountpoint = Self::create_volume(&cli, &name, &[("probe", "volume")]).await?;
+            Self::command_with(
+                &cli,
+                &[
+                    "run".into(),
+                    "--rm".into(),
+                    "--pull=never".into(),
+                    "--label".into(),
+                    "io.runnerctl.probe=volume".into(),
+                    "--network=none".into(),
+                    "--user=0".into(),
+                    "--security-opt=no-new-privileges:true".into(),
+                    "--volume".into(),
+                    format!("{name}:{mountpoint}"),
+                    "--volume".into(),
+                    SOCKET.into(),
+                    "--entrypoint=/bin/sh".into(),
+                    image.into(),
+                    "-c".into(),
+                    "echo \"$3\" > \"$1/probe\" && docker run --rm --pull=never --label io.runnerctl.probe=volume --network=none --user=0 --entrypoint=/bin/sh --volume \"$1:/probe\" \"$2\" -c 'cat /probe/probe'".into(),
+                    "--".into(),
+                    mountpoint,
+                    image.into(),
+                    nonce.clone(),
+                ],
+                None,
+            )
+            .await
+        }
+        .await;
+        let _ = Self::command_with(
+            &cli,
+            &["volume".into(), "rm".into(), "--force".into(), name],
+            None,
+        )
+        .await;
+        ensure!(
+            result.is_ok_and(|out| String::from_utf8_lossy(&out).trim() == nonce),
+            "containers started by jobs cannot see the runner's Docker volume; Docker socket pools do not work with this Docker engine"
+        );
+        Ok(())
+    }
+    /// Creates the volume unless it exists and returns its path on the daemon's host.
+    async fn create_volume(cli: &Cli, name: &str, labels: &[(&str, &str)]) -> Result<String> {
+        let mut args: Vec<String> = vec!["volume".into(), "create".into()];
+        for (key, value) in labels {
+            args.extend(["--label".into(), format!("io.runnerctl.{key}={value}")]);
+        }
+        args.push(name.into());
+        Self::command_with(cli, &args, None).await?;
+        let out = Self::command_with(
+            cli,
+            &[
+                "volume".into(),
+                "inspect".into(),
+                "--format".into(),
+                "{{.Mountpoint}}".into(),
+                name.into(),
+            ],
+            None,
+        )
+        .await?;
+        let mountpoint = String::from_utf8(out)?.trim().to_owned();
+        ensure!(
+            mountpoint.starts_with('/'),
+            "Docker reported no path for volume {name}"
+        );
+        Ok(mountpoint)
+    }
+    pub async fn remove_volumes(run: &Run) -> Result<()> {
+        // --force only ignores volumes that are already gone.
+        Self::command(&[
+            "volume".into(),
+            "rm".into(),
+            "--force".into(),
+            run.id.clone(),
+            runtime_volume(run),
+        ])
+        .await?;
+        Ok(())
+    }
     pub async fn image(image: &str) -> Result<()> {
         Self::command(&["image".into(), "inspect".into(), image.into()]).await?;
         Ok(())
@@ -124,14 +229,14 @@ impl Docker {
     /// state otherwise.
     pub async fn pull(image: &str, quiet: bool) -> Result<()> {
         let progress = if quiet {
-            std::process::Stdio::null()
+            Stdio::null()
         } else {
             eprintln!("Pulling {image}...");
             std::io::stderr().into()
         };
         let status = tokio::time::timeout(
             Duration::from_secs(600),
-            Command::new("docker")
+            Command::new(Cli::current().program)
                 .args(["pull", image])
                 .stdout(progress)
                 .kill_on_drop(true)
@@ -167,7 +272,13 @@ impl Docker {
             && labels["io.runnerctl.run"].as_str() == Some(&run.id)
             && labels["io.runnerctl.pool"].as_str() == Some(&run.pool_id)
     }
-    fn create_args(manager: &str, run: &Run, paths: &Paths) -> Result<Vec<String>> {
+    /// `runtime` is the daemon's path of the runtime volume of a Docker socket pool's run.
+    fn create_args(
+        manager: &str,
+        run: &Run,
+        paths: &Paths,
+        runtime: Option<&str>,
+    ) -> Result<Vec<String>> {
         let bootstrap = paths.home.join("runs").join(&run.id);
         let mut args: Vec<String> = vec![
             "create".into(),
@@ -224,7 +335,10 @@ impl Docker {
         // :Z supports enforcing SELinux hosts; the root entrypoint consumes the token.
         args.extend([
             "--volume".into(),
-            format!("{}:/run/runnerctl:Z", bootstrap.display()),
+            match run.storage {
+                Storage::Volume => format!("{}:/run/runnerctl", run.id),
+                Storage::Bind => format!("{}:/run/runnerctl:Z", bootstrap.display()),
+            },
         ]);
         if run.pool.network() == Network::Host {
             // Services in non-container jobs are reached via localhost, just as
@@ -233,8 +347,20 @@ impl Docker {
         }
         if run.pool.docker_socket {
             // The host daemon must see the same runtime/workspace paths as the runner.
-            let runtime = bootstrap.join("runtime");
-            let shared = daemon_path(&runtime)?;
+            let (mount, shared, uid) = match run.storage {
+                Storage::Volume => {
+                    let mountpoint = runtime.context("missing runtime volume")?;
+                    (
+                        format!("{}:{mountpoint}", runtime_volume(run)),
+                        mountpoint.to_owned(),
+                        0,
+                    )
+                }
+                Storage::Bind => {
+                    let runtime = bootstrap.join("runtime").display().to_string();
+                    (format!("{runtime}:{runtime}:Z"), runtime, host_ids().0)
+                }
+            };
             // The runner starts shell steps from scripts under its root, unquoted.
             ensure!(
                 !shared.contains(char::is_whitespace),
@@ -243,27 +369,103 @@ impl Docker {
             );
             args.extend([
                 "--volume".into(),
-                format!("{}:{shared}:Z", runtime.display()),
+                mount,
                 "--env".into(),
                 format!("RUNNER_ROOT={shared}"),
                 "--env".into(),
-                format!("RUNNER_UID={}", host_ids().0),
-            ]);
-            args.extend([
+                format!("RUNNER_UID={uid}"),
                 "--volume".into(),
-                "/var/run/docker.sock:/var/run/docker.sock".into(),
+                SOCKET.into(),
             ]);
         }
         args.push(run.pool.image.clone());
         Ok(args)
     }
-    pub async fn create(manager: &str, run: &Run, paths: &Paths) -> Result<()> {
-        if run.pool.docker_socket {
-            crate::config::secure_dir(&paths.home.join("runs").join(&run.id).join("runtime"))?;
+    /// Creates the runner container with its bootstrap files; `run.storage` must be current.
+    pub async fn create(manager: &str, run: &Run, paths: &Paths, token: &str) -> Result<()> {
+        let cli = Cli::current();
+        // Paths mean different things to the two CLIs, so never mix them in one runner.
+        ensure!(
+            cli.storage == run.storage,
+            "the Docker CLI changed while creating a runner; it is retried"
+        );
+        let mut runtime = None;
+        match run.storage {
+            Storage::Volume => {
+                let labels = [
+                    ("manager", manager),
+                    ("pool", run.pool_id.as_str()),
+                    ("run", run.id.as_str()),
+                ];
+                Self::create_volume(&cli, &run.id, &labels).await?;
+                if run.pool.docker_socket {
+                    runtime = Some(Self::create_volume(&cli, &runtime_volume(run), &labels).await?);
+                }
+            }
+            Storage::Bind => {
+                let directory = paths.home.join("runs").join(&run.id);
+                crate::config::secure_dir(&directory)?;
+                if run.pool.docker_socket {
+                    crate::config::secure_dir(&directory.join("runtime"))?;
+                }
+            }
         }
-        let args = Self::create_args(manager, run, paths)?;
-        Self::command(&args).await?;
-        Ok(())
+        let args = Self::create_args(manager, run, paths, runtime.as_deref())?;
+        Self::command_with(&cli, &args, None).await?;
+        Self::write_token(run, paths, token).await
+    }
+    /// Gives a created container its registration token.
+    pub async fn write_token(run: &Run, paths: &Paths, token: &str) -> Result<()> {
+        match run.storage {
+            Storage::Bind => crate::config::atomic_write(
+                &paths.home.join("runs").join(&run.id).join("token"),
+                token.as_bytes(),
+            ),
+            Storage::Volume => {
+                let archive = bootstrap_archive(token)?;
+                Self::command_with(
+                    &Cli::current(),
+                    &[
+                        "cp".into(),
+                        "-".into(),
+                        format!("{}:/run/runnerctl", run.id),
+                    ],
+                    Some(&archive),
+                )
+                .await?;
+                Ok(())
+            }
+        }
+    }
+    /// Whether the runner's job-completed hook left its marker.
+    pub async fn completed(run: &Run, paths: &Paths) -> Result<bool> {
+        if run.storage == Storage::Bind {
+            return Ok(paths
+                .home
+                .join("runs")
+                .join(&run.id)
+                .join("completed")
+                .exists());
+        }
+        let output = Self::output(
+            &Cli::current(),
+            &[
+                "cp".into(),
+                format!("{}:/run/runnerctl/completed", run.id),
+                "-".into(),
+            ],
+            None,
+        )
+        .await?;
+        if output.status.success() {
+            return Ok(true);
+        }
+        ensure!(
+            String::from_utf8_lossy(&output.stderr).contains("Could not find the file"),
+            "cannot read the completion marker of runner {}",
+            run.id
+        );
+        Ok(false)
     }
     pub async fn start(id: &str) -> Result<()> {
         Self::command(&["start".into(), id.into()]).await?;
@@ -338,7 +540,7 @@ impl Docker {
     pub async fn logs(id: &str) -> Result<String> {
         let out = tokio::time::timeout(
             Duration::from_secs(30),
-            Command::new("docker")
+            Command::new(Cli::current().program)
                 .args(["logs", "--tail", "1000", id])
                 .kill_on_drop(true)
                 .output(),
@@ -354,15 +556,15 @@ impl Docker {
     pub async fn archive(id: &str, paths: &Paths) -> Result<()> {
         let file = paths.home.join("logs").join(format!("{id}.tar"));
         // Docker cp creates a bounded archive on stdout; stream to disk and cap size.
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut child = Command::new("docker")
+        use tokio::io::AsyncReadExt;
+        let mut child = Command::new(Cli::current().program)
             .args([
                 "cp",
                 &format!("{id}:/home/runner/actions-runner/_diag/."),
                 "-",
             ])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()?;
         let result: Result<()> = tokio::time::timeout(Duration::from_secs(30), async {
@@ -420,26 +622,27 @@ mod tests {
             force: false,
             completed_job: false,
             log_saved: false,
+            storage: Storage::Bind,
         }
     }
 
     #[test]
     fn runner_containers_block_privilege_escalation_unless_the_pool_allows_it() {
         let paths = Paths::new(std::env::temp_dir().join("runnerctl-args-test")).unwrap();
-        let blocked = Docker::create_args("manager", &run(false), &paths).unwrap();
+        let blocked = Docker::create_args("manager", &run(false), &paths, None).unwrap();
         assert!(
             blocked
                 .windows(2)
                 .any(|w| w == ["--security-opt", "no-new-privileges:true"])
         );
-        let allowed = Docker::create_args("manager", &run(true), &paths).unwrap();
+        let allowed = Docker::create_args("manager", &run(true), &paths, None).unwrap();
         assert!(!allowed.iter().any(|a| a.contains("no-new-privileges")));
     }
     #[test]
     fn docker_socket_pools_use_the_host_network_unless_set_to_bridge() {
         let paths = Paths::new(std::env::temp_dir().join("runnerctl-args-test")).unwrap();
         let host = |run: &Run| {
-            Docker::create_args("manager", run, &paths)
+            Docker::create_args("manager", run, &paths, None)
                 .unwrap()
                 .windows(2)
                 .any(|w| w == ["--network", "host"])
@@ -452,7 +655,7 @@ mod tests {
         run.pool.docker_socket = true;
         assert!(host(&run));
         run.pool.network = Some(Network::Bridge);
-        let args = Docker::create_args("manager", &run, &paths).unwrap();
+        let args = Docker::create_args("manager", &run, &paths, None).unwrap();
         assert!(!args.iter().any(|a| a == "--network"));
         assert!(
             args.iter()
@@ -463,12 +666,12 @@ mod tests {
     fn resource_limits_are_passed_to_docker_create_only_when_set() {
         let paths = Paths::new(std::env::temp_dir().join("runnerctl-args-test")).unwrap();
         let mut run = run(false);
-        let unlimited = Docker::create_args("manager", &run, &paths).unwrap();
+        let unlimited = Docker::create_args("manager", &run, &paths, None).unwrap();
         assert!(!unlimited.iter().any(|a| a == "--cpus" || a == "--memory"));
 
         run.pool.cpus = Some(1.5);
         run.pool.memory = Some("512m".into());
-        let limited = Docker::create_args("manager", &run, &paths).unwrap();
+        let limited = Docker::create_args("manager", &run, &paths, None).unwrap();
         assert!(limited.windows(2).any(|w| w == ["--cpus", "1.5"]));
         assert!(limited.windows(2).any(|w| w == ["--memory", "512m"]));
     }
@@ -481,7 +684,7 @@ mod tests {
             "-Djava.net.preferIPv4Stack=true".into(),
         );
         run.pool.env.insert("EMPTY".into(), String::new());
-        let args = Docker::create_args("manager", &run, &paths).unwrap();
+        let args = Docker::create_args("manager", &run, &paths, None).unwrap();
         for entry in [
             "JAVA_TOOL_OPTIONS=-Djava.net.preferIPv4Stack=true",
             "EMPTY=",
@@ -490,17 +693,47 @@ mod tests {
         }
         assert_eq!(args.last().unwrap(), &run.pool.image);
     }
-    #[cfg(windows)]
     #[test]
-    fn windows_paths_map_to_docker_desktop_vm_paths() {
+    fn volume_runs_mount_no_host_path_and_share_the_daemon_path() {
+        let paths = Paths::new(std::env::temp_dir().join("runner ctl-args-test")).unwrap();
+        let mut run = run(false);
+        run.storage = Storage::Volume;
+        run.pool.docker_socket = true;
+        let mountpoint = "/var/lib/docker/volumes/rc-test-runtime/_data";
+        let args = Docker::create_args("manager", &run, &paths, Some(mountpoint)).unwrap();
+        let volumes: Vec<&str> = args
+            .windows(2)
+            .filter(|w| w[0] == "--volume")
+            .map(|w| w[1].as_str())
+            .collect();
         assert_eq!(
-            daemon_path(Path::new(r"C:\Users\me\AppData\Local\runnerctl\runs")).unwrap(),
-            "/run/desktop/mnt/host/c/Users/me/AppData/Local/runnerctl/runs"
+            volumes,
+            [
+                "rc-test:/run/runnerctl",
+                "rc-test-runtime:/var/lib/docker/volumes/rc-test-runtime/_data",
+                SOCKET
+            ]
         );
-        assert_eq!(
-            daemon_path(Path::new(r"\\?\D:\runnerctl")).unwrap(),
-            "/run/desktop/mnt/host/d/runnerctl"
-        );
-        assert!(daemon_path(Path::new(r"\\server\share\runnerctl")).is_err());
+        let root = format!("RUNNER_ROOT={mountpoint}");
+        assert!(args.contains(&root) && args.contains(&"RUNNER_UID=0".into()));
+    }
+    #[test]
+    fn bootstrap_archive_keeps_the_token_private() {
+        let bytes = bootstrap_archive("secret").unwrap();
+        let mut archive = tar::Archive::new(bytes.as_slice());
+        let entries: Vec<(String, u32, u64)> = archive
+            .entries()
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let header = entry.header();
+                (
+                    entry.path().unwrap().display().to_string(),
+                    header.mode().unwrap(),
+                    header.uid().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(entries, [("token".into(), 0o600, 0)]);
     }
 }

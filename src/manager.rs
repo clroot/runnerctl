@@ -1,6 +1,7 @@
 use crate::{
     config::{self, Config, Paths},
     docker::Docker,
+    docker_cli::{Cli, Storage},
     github::{self, Github, RemoteRunner},
     ipc,
     protocol::{FieldUpdate, Request, Response},
@@ -672,7 +673,8 @@ impl Engine {
             {
                 run.phase = observed_phase(remote).into();
                 // Remove short-lived bootstrap secret after registration is observed.
-                if remote.is_some() {
+                // Runners with a volume delete it themselves before they register.
+                if remote.is_some() && run.storage == Storage::Bind {
                     let _ = fs::remove_file(self.paths.home.join("runs").join(&id).join("token"));
                 }
                 self.state.runs.insert(id, run);
@@ -686,10 +688,8 @@ impl Engine {
                 let token = self
                     .external(github.token(&pool.auth, &auth, &scope))
                     .await?;
-                config::atomic_write(
-                    &self.paths.home.join("runs").join(&id).join("token"),
-                    token.as_bytes(),
-                )?;
+                self.external(Docker::write_token(&run, &paths, &token))
+                    .await?;
                 self.external(Docker::start(&id)).await?;
                 run.phase = "starting".into();
                 self.state.runs.insert(id, run);
@@ -702,13 +702,14 @@ impl Engine {
                 }
                 // Generation was saved before Docker create; deterministic name recovers retries.
                 self.external(Docker::image(&run.pool.image)).await?;
-                let dir = self.paths.home.join("runs").join(&id);
-                config::secure_dir(&dir)?;
                 let token = self
                     .external(github.token(&pool.auth, &auth, &scope))
                     .await?;
-                config::atomic_write(&dir.join("token"), token.as_bytes())?;
-                self.external(Docker::create(&manager_id, &run, &paths))
+                // Docker Desktop can have switched engines since the run was recorded.
+                run.storage = Cli::current().storage;
+                self.state.runs.insert(id.clone(), run.clone());
+                self.save()?;
+                self.external(Docker::create(&manager_id, &run, &paths, &token))
                     .await?;
                 self.external(Docker::start(&id)).await?;
                 run.phase = "starting".into();
@@ -716,13 +717,14 @@ impl Engine {
                 self.save()?;
                 continue;
             } else if let Some(container) = container {
-                run.completed_job = self
-                    .paths
-                    .home
-                    .join("runs")
-                    .join(&id)
-                    .join("completed")
-                    .exists();
+                run.completed_job = match self.external(Docker::completed(&run, &paths)).await {
+                    Ok(completed) => completed,
+                    Err(error) if error.is::<ReconcileInterrupted>() => return Err(error),
+                    Err(error) => {
+                        cleanup_error.get_or_insert(error);
+                        continue;
+                    }
+                };
                 if unexpected_exit(&run) {
                     interrupted = self.stopped_by_reboot(container, &run.pool.image).await?;
                 }
@@ -775,10 +777,23 @@ impl Engine {
                     );
                 }
             }
+            if run.storage == Storage::Volume {
+                if let Err(error) = self.external(Docker::remove_volumes(&run)).await {
+                    cleanup_error.get_or_insert(error);
+                    continue;
+                }
+            }
             let directory = paths.home.join("runs").join(&id);
             if directory.exists() {
                 if let Err(error) = fs::remove_dir_all(&directory) {
-                    if run.pool.docker_socket {
+                    if Cli::current().storage == Storage::Volume {
+                        // After a switch to Docker VMM no container can reach these files, so
+                        // waiting for a repair would block the pool for good.
+                        eprintln!(
+                            "warning: cannot remove {} of pool {name}: {error}. The current Docker engine cannot repair its permissions; remove it as root",
+                            directory.display()
+                        );
+                    } else if run.pool.docker_socket {
                         if let Err(error) = self
                             .external(Docker::repair_runtime_permissions(&run, &paths))
                             .await
@@ -845,6 +860,7 @@ impl Engine {
                 force: false,
                 completed_job: false,
                 log_saved: false,
+                storage: Cli::current().storage,
             };
             self.state.runs.insert(id, run);
             self.save()?;
@@ -964,8 +980,19 @@ async fn diagnose(state: &State, github: &Github, paths: &Paths) -> Result<Value
             "replicas":p.replicas,"available":health.available,"unknown":health.unknown,"error":ps.error,
             "retry_at":ps.retry_at,"observed_at":ps.observed_at,"reasons":health.reasons}));
     }
+    if Cli::current().storage == Storage::Volume {
+        // Only the jobs of Docker socket pools need more than a plain volume.
+        if let Some(pool) = state
+            .config
+            .pools
+            .iter()
+            .find(|p| p.docker_socket && checked_images[&p.image].is_ok())
+        {
+            let shared = Docker::shares_volume(&pool.image).await;
+            checks.push(json!({"check":"docker:volume","ok":shared.is_ok(),"error":shared.err().map(|e|e.to_string())}));
+        }
     // Runner bootstrap directories are bind-mounted from here; checked with a local image.
-    if let Some(image) = checked_images
+    } else if let Some(image) = checked_images
         .iter()
         .find_map(|(image, version)| version.is_ok().then_some(image))
     {
@@ -1269,6 +1296,7 @@ mod tests {
             force: false,
             completed_job: false,
             log_saved: false,
+            storage: Storage::Bind,
         }
     }
     #[test]
@@ -1771,11 +1799,17 @@ mod tests {
             force: false,
             completed_job: false,
             log_saved: false,
+            storage: Storage::Bind,
         };
         let mut c = json!({"Config":{"Labels":{"io.runnerctl.manager":e.state.manager_id,"io.runnerctl.pool":run.pool_id,"io.runnerctl.run":run.id}}});
         assert!(Docker::owned(&c, &e.state.manager_id, &run));
         c["Config"]["Labels"]["io.runnerctl.pool"] = json!("another");
         assert!(!Docker::owned(&c, &e.state.manager_id, &run));
+        // State saved before runners could use volumes.
+        let mut saved = serde_json::to_value(&run).unwrap();
+        saved.as_object_mut().unwrap().remove("storage");
+        let old: Run = serde_json::from_value(saved).unwrap();
+        assert_eq!(old.storage, Storage::Bind);
     }
     #[tokio::test]
     #[ignore = "requires Docker and the local/runnerctl-test:1 image; see tests/README.md"]
@@ -1797,27 +1831,9 @@ mod tests {
         })
         .await
         .unwrap();
-        struct Cleanup(String);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                if let Ok(out) = std::process::Command::new("docker")
-                    .args([
-                        "ps",
-                        "-aq",
-                        "--filter",
-                        &format!("label=io.runnerctl.manager={}", self.0),
-                    ])
-                    .output()
-                {
-                    for id in String::from_utf8_lossy(&out.stdout).split_whitespace() {
-                        let _ = std::process::Command::new("docker")
-                            .args(["rm", "-f", id])
-                            .output();
-                    }
-                }
-            }
-        }
-        let _cleanup = Cleanup(e.state.manager_id.clone());
+        let _cleanup = recovery_tests::DockerCleanup {
+            manager_id: e.state.manager_id.clone(),
+        };
         for _ in 0..4 {
             e.tick().await.unwrap();
         }
