@@ -112,6 +112,8 @@ Runners keep their token, and with `--docker-socket` their runtime and workspace
 
 [Docker VMM](https://docs.docker.com/desktop/features/vmm/) runs containers in a VM separate from WSL. It leaves WSL distributions without a Docker socket and cannot bind-mount files stored in them. When runnerctl in a WSL2 distribution finds no Docker socket, it runs Docker Desktop's `docker.exe` instead and keeps runners in Docker volumes, as on native Windows. `--home` stays where it is. This needs WSL interop, which is on by default. A distribution with its own Docker Engine, or with `DOCKER_HOST` or `DOCKER_CONTEXT` set, is left alone.
 
+You can relay `/var/run/docker.sock` in the distribution to Docker VMM for other tools, for example with `docker.exe system dial-stdio`. runnerctl recognizes Docker Desktop behind such a socket by its kernel, which differs from WSL's, and still uses `docker.exe` and volumes: the relay carries API calls, not files.
+
 The local checks pass with Docker VMM, and runners register and come online; the real GitHub suite has not run on it. See [compatibility](compatibility.md).
 
 To switch:

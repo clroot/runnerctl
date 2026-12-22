@@ -9,8 +9,11 @@ use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 #[cfg(unix)]
 use std::{
-    io::ErrorKind,
+    io::{ErrorKind, Read, Write},
+    os::unix::{fs::MetadataExt, net::UnixStream},
     path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, Instant},
 };
 
 /// Where a runner keeps its bootstrap files, runtime and workspace.
@@ -68,7 +71,7 @@ pub fn wsl() -> bool {
 }
 
 /// Docker Desktop's docker.exe, when this is a WSL distribution without a Docker socket, as
-/// with Docker VMM. A distribution with its own Docker Engine keeps using it even while it
+/// with Docker VMM, or with one that something relays to that VM. A distribution with its own Docker Engine keeps using it even while it
 /// is down: another daemon would report that engine's runners as gone.
 #[cfg(unix)]
 fn windows_cli() -> Option<PathBuf> {
@@ -82,8 +85,11 @@ fn windows_cli() -> Option<PathBuf> {
         ]
         .iter()
         .any(|path| Path::new(path).exists())
-        || !socket_absent(Path::new("/var/run/docker.sock"))
     {
+        return None;
+    }
+    let socket = Path::new("/var/run/docker.sock");
+    if !relayed(socket) && !socket_absent(socket) {
         return None;
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -94,12 +100,74 @@ fn windows_cli() -> Option<PathBuf> {
 /// to a daemon that is there.
 #[cfg(unix)]
 fn socket_absent(path: &Path) -> bool {
-    std::os::unix::net::UnixStream::connect(path).is_err_and(|error| {
+    UnixStream::connect(path).is_err_and(|error| {
         matches!(
             error.kind(),
             ErrorKind::NotFound | ErrorKind::ConnectionRefused
         )
     })
+}
+
+/// Whether the socket leads to Docker Desktop in a VM other than WSL's, which cannot
+/// bind-mount files of this distribution. The answer is kept for a while: a relay can start
+/// a process for every connection.
+#[cfg(unix)]
+fn relayed(socket: &Path) -> bool {
+    struct Known {
+        socket: (u64, u64),
+        relayed: bool,
+        until: Instant,
+    }
+    static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
+    let Ok(metadata) = std::fs::metadata(socket) else {
+        return false;
+    };
+    let id = (metadata.dev(), metadata.ino());
+    let mut known = KNOWN.lock().unwrap_or_else(|error| error.into_inner());
+    let last = known.as_ref().filter(|known| known.socket == id);
+    if let Some(last) = last.filter(|last| Instant::now() < last.until) {
+        return last.relayed;
+    }
+    let answer = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .ok()
+        .and_then(|kernel| in_other_vm(&daemon_version(socket).ok()?, kernel.trim()));
+    // While the daemon is down, keep what it last said and ask again soon.
+    let relayed = answer.unwrap_or_else(|| last.is_some_and(|last| last.relayed));
+    let keep = Duration::from_secs(if answer.is_some() { 60 } else { 5 });
+    *known = Some(Known {
+        socket: id,
+        relayed,
+        until: Instant::now() + keep,
+    });
+    relayed
+}
+
+/// The daemon's reply to GET /version, asked without a docker CLI: systemd services may
+/// have none on PATH.
+#[cfg(unix)]
+fn daemon_version(socket: &Path) -> std::io::Result<Vec<u8>> {
+    let mut stream = UnixStream::connect(socket)?;
+    let timeout = Some(Duration::from_secs(3));
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
+    // HTTP/1.0 gives an unchunked body that ends with the connection.
+    stream.write_all(b"GET /version HTTP/1.0\r\nHost: docker\r\n\r\n")?;
+    let mut reply = Vec::new();
+    stream.take(1024 * 1024).read_to_end(&mut reply)?;
+    Ok(reply)
+}
+
+/// All WSL2 distributions, and Docker Desktop's WSL 2 engine, run on one kernel. None when
+/// the reply is not a Docker version.
+#[cfg(unix)]
+fn in_other_vm(reply: &[u8], kernel: &str) -> Option<bool> {
+    let body = reply.windows(4).position(|bytes| bytes == b"\r\n\r\n")? + 4;
+    let version: serde_json::Value = serde_json::from_slice(&reply[body..]).ok()?;
+    let daemon = version["KernelVersion"].as_str()?;
+    let desktop = version["Platform"]["Name"]
+        .as_str()
+        .is_some_and(|name| name.starts_with("Docker Desktop"));
+    Some(desktop && daemon != kernel)
 }
 
 /// systemd services do not get the Windows PATH, so also look where Docker Desktop installs.
@@ -174,5 +242,45 @@ mod tests {
         assert!(!socket_absent(&path));
         drop(listener);
         assert!(socket_absent(&path));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn only_docker_desktop_on_another_kernel_is_in_another_vm() {
+        let wsl = "6.18.58.1-microsoft-standard-WSL2";
+        let reply = |platform: &str, kernel: &str| {
+            let body = serde_json::json!({"Platform": {"Name": platform}, "KernelVersion": kernel});
+            in_other_vm(format!("HTTP/1.0 200 OK\r\n\r\n{body}").as_bytes(), wsl)
+        };
+        let desktop = "Docker Desktop 4.103.0 (249122)";
+        assert_eq!(reply(desktop, "7.0.14-linuxkit"), Some(true));
+        assert_eq!(reply(desktop, wsl), Some(false));
+        // Another machine's engine, for example through an SSH tunnel.
+        assert_eq!(
+            reply("Docker Engine - Community", "6.8.0-generic"),
+            Some(false)
+        );
+        assert_eq!(in_other_vm(b"", wsl), None);
+        assert_eq!(in_other_vm(b"HTTP/1.0 502 Bad\r\n\r\nno", wsl), None);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_relayed_socket_is_recognized_and_asked_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("docker.sock");
+        assert!(!relayed(&path));
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        // One reply only: a second question would find no daemon.
+        let daemon = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 512];
+            let length = stream.read(&mut request).unwrap();
+            assert!(request[..length].starts_with(b"GET /version "));
+            stream
+                .write_all(b"HTTP/1.0 200 OK\r\n\r\n{\"Platform\":{\"Name\":\"Docker Desktop 4\"},\"KernelVersion\":\"other\"}")
+                .unwrap();
+        });
+        assert!(relayed(&path));
+        daemon.join().unwrap();
+        assert!(relayed(&path));
     }
 }
